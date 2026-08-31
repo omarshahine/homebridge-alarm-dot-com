@@ -1,0 +1,98 @@
+import type { JsonApiError, OtpMethod } from './types.js'
+
+export interface ErrorContext {
+  status?: number
+  url?: string
+  code?: number
+  detail?: string
+}
+
+export class AlarmDotComError extends Error {
+  readonly status?: number
+  readonly url?: string
+  readonly code?: number
+  readonly detail?: string
+
+  constructor(message: string, context: ErrorContext = {}) {
+    super(message)
+    this.name = new.target.name
+    this.status = context.status
+    this.url = context.url
+    this.code = context.code
+    this.detail = context.detail
+  }
+}
+
+export class InvalidCredentialsError extends AlarmDotComError {}
+export class AccountLockedError extends AlarmDotComError {}
+export class MfaSetupRequiredError extends AlarmDotComError {}
+export class InvalidOtpError extends AlarmDotComError {}
+export class SessionExpiredError extends AlarmDotComError {}
+export class NotAuthorizedError extends AlarmDotComError {}
+export class RateLimitedError extends AlarmDotComError {}
+export class ValidationError extends AlarmDotComError {}
+export class UnexpectedResponseError extends AlarmDotComError {}
+
+export class OtpRequiredError extends AlarmDotComError {
+  readonly methods: OtpMethod[]
+  readonly maskedEmail?: string
+  readonly maskedPhone?: string
+
+  constructor(
+    message: string,
+    options: { methods?: OtpMethod[], maskedEmail?: string, maskedPhone?: string } & ErrorContext = {},
+  ) {
+    super(message, options)
+    this.methods = options.methods ?? []
+    this.maskedEmail = options.maskedEmail
+    this.maskedPhone = options.maskedPhone
+  }
+}
+
+function firstError(body: unknown): JsonApiError | undefined {
+  if (!body || typeof body !== 'object') {
+    return undefined
+  }
+  const errors = (body as { errors?: unknown }).errors
+  if (!Array.isArray(errors) || errors.length === 0) {
+    return undefined
+  }
+  const first = errors[0]
+  return first && typeof first === 'object' ? first as JsonApiError : undefined
+}
+
+function describe(status: number, url: string, detail?: string): string {
+  const path = (() => {
+    try {
+      return new URL(url).pathname
+    } catch {
+      return url
+    }
+  })()
+  return `Alarm.com responded ${status} for ${path}${detail ? `: ${detail}` : ''}`
+}
+
+export function errorFromResponse(status: number, url: string, body: unknown): AlarmDotComError {
+  const first = firstError(body)
+  const code = first?.code ?? (first?.status ? Number(first.status) : undefined) ?? status
+  const detail = first?.detail ?? first?.title
+  const context: ErrorContext = { status, url, code, detail }
+  const message = describe(status, url, detail)
+
+  switch (code) {
+    case 401:
+    case 403:
+      return new SessionExpiredError(message, context)
+    case 406:
+    case 423:
+      return new NotAuthorizedError(message, context)
+    case 409:
+      return new OtpRequiredError(message, context)
+    case 422:
+      return new ValidationError(message, context)
+    case 429:
+      return new RateLimitedError(message, context)
+    default:
+      return new AlarmDotComError(message, context)
+  }
+}
