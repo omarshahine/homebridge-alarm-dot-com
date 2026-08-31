@@ -46,6 +46,14 @@ describe('alarmDotComClient.getWebSocketUrl', () => {
     await expect(client.getWebSocketUrl()).resolves.toBe('wss://webskt.alarm.com:8443/?auth=TOKEN')
     expect(fake.calls.at(-1)!.headers.get('accept')).toBe('application/json')
   })
+
+  it('never percent-encodes the base64 auth token', async () => {
+    const routes = standardRoutes()
+    routes.push({ path: '/web/api/websockets/token', reply: { json: { value: 'a+b/c==', metaData: { endpoint: 'wss://webskt.alarm.com:8443/' }, errors: [] }, headers: { 'content-type': 'application/json' } } })
+    const fake = createFakeFetch(routes)
+    const client = new AlarmDotComClient({ username: 'u', password: 'p', fetch: fake.fetch })
+    await expect(client.getWebSocketUrl()).resolves.toBe('wss://webskt.alarm.com:8443/?auth=a+b/c==')
+  })
 })
 
 describe('eventStream', () => {

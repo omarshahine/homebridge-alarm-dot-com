@@ -365,10 +365,9 @@ export class AlarmDotComClient extends EventEmitter {
     if (!token || !endpoint) {
       throw new UnexpectedResponseError('Alarm.com websocket token response was missing the token or endpoint', { url: res.url })
     }
-    const url = new URL(endpoint)
-    url.pathname = '/'
-    url.searchParams.set('auth', token)
-    return url.toString()
+    // The token is base64 and Alarm.com's socket server compares it raw:
+    // percent-encoding the + / = characters gets the handshake rejected.
+    return `${endpoint.replace(/\/+$/, '')}/?auth=${token}`
   }
 }
 
