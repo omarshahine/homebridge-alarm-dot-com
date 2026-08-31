@@ -1,0 +1,232 @@
+import type { DeviceEvent, Logger } from './types.js'
+
+import { EventEmitter } from 'node:events'
+
+import { SessionExpiredError } from './errors.js'
+import { PartitionState, SensorState, silentLogger } from './types.js'
+
+export interface WebSocketLike {
+  readyState: number
+  addEventListener: (type: 'open' | 'message' | 'close' | 'error', listener: (event: any) => void) => void
+  close: () => void
+}
+
+export type WebSocketConstructor = new (url: string) => WebSocketLike
+
+export interface EventStreamOptions {
+  getUrl: () => Promise<string>
+  logger?: Logger
+  WebSocketImpl?: WebSocketConstructor
+  random?: () => number
+  maxFailuresBeforeFallback?: number
+}
+
+const PARTITION_EVENTS: Record<number, PartitionState> = {
+  8: PartitionState.Disarmed,
+  9: PartitionState.ArmedStay,
+  10: PartitionState.ArmedAway,
+  113: PartitionState.ArmedNight,
+}
+
+const ALARM_EVENTS: Record<number, DeviceEvent['alarm']> = {
+  1: 'triggered',
+  62: 'pending',
+  238: 'cancelled',
+}
+
+const SENSOR_EVENTS: Record<number, SensorState> = {
+  0: SensorState.Closed,
+  15: SensorState.Open,
+}
+
+const BYPASS_EVENTS: Record<number, boolean> = { 13: true, 35: false }
+const TAMPER_EVENT = 7
+
+export const MIN_RECONNECT_MS = 5_000
+export const MAX_RECONNECT_MS = 300_000
+
+/** Turn a raw websocket frame into a DeviceEvent, or undefined for frames we ignore. */
+export function parseFrame(raw: string): DeviceEvent | undefined {
+  let frame: Record<string, unknown>
+  try {
+    frame = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!frame || typeof frame !== 'object' || typeof frame.EventType !== 'number') {
+    return undefined
+  }
+  if (frame.UnitId === undefined || frame.DeviceId === undefined) {
+    return undefined
+  }
+  const eventType = frame.EventType
+  const event: DeviceEvent = { deviceId: `${frame.UnitId}-${frame.DeviceId}`, eventType }
+  if (eventType in PARTITION_EVENTS) {
+    event.partitionState = PARTITION_EVENTS[eventType]
+  } else if (eventType in ALARM_EVENTS) {
+    event.alarm = ALARM_EVENTS[eventType]
+  } else if (eventType in SENSOR_EVENTS) {
+    event.sensorState = SENSOR_EVENTS[eventType]
+  } else if (eventType in BYPASS_EVENTS) {
+    event.bypassed = BYPASS_EVENTS[eventType]
+  } else if (eventType === TAMPER_EVENT) {
+    event.tampered = true
+  }
+  return event
+}
+
+export class EventStream extends EventEmitter {
+  private readonly options: EventStreamOptions
+  private readonly logger: Logger
+  private readonly random: () => number
+  private readonly maxFailures: number
+  private socket?: WebSocketLike
+  private timer?: NodeJS.Timeout
+  private stopped = true
+  private opened = false
+  private everConnected = false
+  private failures = 0
+  private fallbackAnnounced = false
+  private reconnectImmediately = false
+
+  constructor(options: EventStreamOptions) {
+    super()
+    this.options = options
+    this.logger = options.logger ?? silentLogger
+    this.random = options.random ?? Math.random
+    this.maxFailures = options.maxFailuresBeforeFallback ?? 5
+  }
+
+  get connected(): boolean {
+    return this.opened
+  }
+
+  start(): void {
+    if (!this.stopped) {
+      return
+    }
+    this.stopped = false
+    void this.connect()
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.clearTimer()
+    this.socket?.close()
+    this.socket = undefined
+    this.opened = false
+  }
+
+  /** Drop the current socket and reconnect right away with a fresh token. */
+  reconnect(): void {
+    if (this.stopped) {
+      return
+    }
+    this.clearTimer()
+    if (this.socket) {
+      this.reconnectImmediately = true
+      this.socket.close()
+    } else {
+      void this.connect()
+    }
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped) {
+      return
+    }
+    let url: string
+    try {
+      url = await this.options.getUrl()
+    } catch (error) {
+      this.failures++
+      if (error instanceof SessionExpiredError) {
+        this.emit('authError', error)
+      } else {
+        this.logger.warn(`Alarm.com websocket token request failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      this.scheduleReconnect()
+      return
+    }
+    if (this.stopped) {
+      return
+    }
+    const Impl = this.options.WebSocketImpl ?? (globalThis.WebSocket as unknown as WebSocketConstructor)
+    const socket = new Impl(url)
+    this.socket = socket
+    this.opened = false
+
+    socket.addEventListener('open', () => {
+      this.opened = true
+      this.failures = 0
+      this.fallbackAnnounced = false
+      const isReconnect = this.everConnected
+      this.everConnected = true
+      this.logger.info(isReconnect ? 'Alarm.com live updates reconnected' : 'Alarm.com live updates connected')
+      this.emit('connected')
+      if (isReconnect) {
+        this.emit('reconnected')
+      }
+    })
+    socket.addEventListener('message', (event: { data: unknown }) => {
+      const parsed = parseFrame(String(event.data))
+      if (parsed) {
+        this.emit('event', parsed)
+      }
+    })
+    socket.addEventListener('error', () => {
+      this.logger.debug('Alarm.com websocket error')
+    })
+    socket.addEventListener('close', (event: { code?: number }) => {
+      if (this.socket !== socket) {
+        return
+      }
+      this.socket = undefined
+      const wasOpen = this.opened
+      this.opened = false
+      if (this.stopped) {
+        return
+      }
+      if (!wasOpen) {
+        this.failures++
+      }
+      const code = event.code ?? 0
+      if (code === 1008) {
+        this.logger.debug('Alarm.com websocket rejected the token; a new one will be requested')
+      }
+      this.emit('disconnected', code)
+      if (this.reconnectImmediately) {
+        this.reconnectImmediately = false
+        void this.connect()
+        return
+      }
+      this.scheduleReconnect()
+    })
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped) {
+      return
+    }
+    if (this.failures >= this.maxFailures && !this.fallbackAnnounced) {
+      this.fallbackAnnounced = true
+      this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers`)
+      this.emit('fallback')
+    }
+    const exponent = Math.min(Math.max(this.failures - 1, 0), 6)
+    const base = Math.min(MIN_RECONNECT_MS * 2 ** exponent, MAX_RECONNECT_MS)
+    const delay = Math.round(base * (0.75 + this.random() * 0.5))
+    this.clearTimer()
+    this.timer = setTimeout(() => {
+      void this.connect()
+    }, delay)
+    this.timer.unref()
+  }
+
+  private clearTimer(): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+  }
+}

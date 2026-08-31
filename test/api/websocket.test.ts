@@ -1,0 +1,165 @@
+import type { DeviceEvent } from '../../src/api/types.js'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { AlarmDotComClient } from '../../src/api/client.js'
+import { SessionExpiredError } from '../../src/api/errors.js'
+import { PartitionState, SensorState } from '../../src/api/types.js'
+import { EventStream, parseFrame } from '../../src/api/websocket.js'
+import { createFakeFetch } from '../helpers/fake-fetch.js'
+import { FakeSocket } from '../helpers/fake-socket.js'
+import { standardRoutes } from '../helpers/routes.js'
+
+describe('parseFrame', () => {
+  const base = { EventDateUtc: '2026-08-31T20:00:00Z', UnitId: 103238342, DeviceId: 1, EventValue: 0, CorrelatedId: null, QstringForExtraData: '', DeviceType: 1 }
+
+  it('maps partition arming events', () => {
+    expect(parseFrame(JSON.stringify({ ...base, EventType: 9 }))).toEqual({ deviceId: '103238342-1', eventType: 9, partitionState: PartitionState.ArmedStay })
+    expect(parseFrame(JSON.stringify({ ...base, EventType: 113 }))).toMatchObject({ partitionState: PartitionState.ArmedNight })
+    expect(parseFrame(JSON.stringify({ ...base, EventType: 8 }))).toMatchObject({ partitionState: PartitionState.Disarmed })
+  })
+
+  it('maps alarm, sensor, bypass and tamper events', () => {
+    expect(parseFrame(JSON.stringify({ ...base, EventType: 1 }))).toMatchObject({ alarm: 'triggered' })
+    expect(parseFrame(JSON.stringify({ ...base, EventType: 238 }))).toMatchObject({ alarm: 'cancelled' })
+    expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 15 }))).toEqual({ deviceId: '103238342-2', eventType: 15, sensorState: SensorState.Open })
+    expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 0 }))).toMatchObject({ sensorState: SensorState.Closed })
+    expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 13 }))).toMatchObject({ bypassed: true })
+    expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 35 }))).toMatchObject({ bypassed: false })
+    expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 7 }))).toMatchObject({ tampered: true })
+  })
+
+  it('returns a bare event for unknown types and ignores non-event frames', () => {
+    expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 999 }))).toEqual({ deviceId: '103238342-2', eventType: 999 })
+    expect(parseFrame(JSON.stringify({ ChangeDateUtc: 'x', UnitId: 1, DeviceId: 2, Property: 1, PropertyValue: 7000 }))).toBeUndefined()
+    expect(parseFrame(JSON.stringify({ EventDateUtc: 'x', UnitId: 1, DeviceId: 2, NewState: 1, FlagMask: 1 }))).toBeUndefined()
+    expect(parseFrame('not json')).toBeUndefined()
+  })
+})
+
+describe('alarmDotComClient.getWebSocketUrl', () => {
+  it('fetches a token and builds the endpoint URL', async () => {
+    const routes = standardRoutes()
+    routes.push({ path: '/web/api/websockets/token', reply: { json: { value: 'TOKEN', metaData: { endpoint: 'wss://webskt.alarm.com:8443' }, errors: [] }, headers: { 'content-type': 'application/json' } } })
+    const fake = createFakeFetch(routes)
+    const client = new AlarmDotComClient({ username: 'u', password: 'p', fetch: fake.fetch })
+    await expect(client.getWebSocketUrl()).resolves.toBe('wss://webskt.alarm.com:8443/?auth=TOKEN')
+    expect(fake.calls.at(-1)!.headers.get('accept')).toBe('application/json')
+  })
+})
+
+describe('eventStream', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    FakeSocket.reset()
+  })
+  afterEach(() => vi.useRealTimers())
+
+  function stream(getUrl = vi.fn(async () => 'wss://x/?auth=t'), extra: Partial<ConstructorParameters<typeof EventStream>[0]> = {}) {
+    const s = new EventStream({ getUrl, WebSocketImpl: FakeSocket as any, random: () => 0.5, ...extra })
+    const events: DeviceEvent[] = []
+    const emitted: string[] = []
+    s.on('event', e => events.push(e))
+    for (const name of ['connected', 'reconnected', 'disconnected', 'fallback', 'authError']) {
+      s.on(name, () => emitted.push(name))
+    }
+    return { s, events, emitted, getUrl }
+  }
+
+  async function flush() {
+    await vi.advanceTimersByTimeAsync(0)
+  }
+
+  it('connects with a fresh token and emits parsed events', async () => {
+    const { s, events, emitted } = stream()
+    s.start()
+    await flush()
+    expect(FakeSocket.instances).toHaveLength(1)
+    FakeSocket.instances[0].serverOpen()
+    expect(emitted).toEqual(['connected'])
+    expect(s.connected).toBe(true)
+    FakeSocket.instances[0].serverMessage({ EventDateUtc: 'x', UnitId: 1, DeviceId: 2, EventType: 15, EventValue: 0 })
+    expect(events).toEqual([{ deviceId: '1-2', eventType: 15, sensorState: SensorState.Open }])
+    s.stop()
+  })
+
+  it('reconnects with backoff, fetches a new token each time, and emits reconnected', async () => {
+    const { s, emitted, getUrl } = stream()
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverOpen()
+    FakeSocket.instances[0].serverClose(1008)
+    expect(emitted).toEqual(['connected', 'disconnected'])
+    expect(s.connected).toBe(false)
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(FakeSocket.instances).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(FakeSocket.instances).toHaveLength(2)
+    expect(getUrl).toHaveBeenCalledTimes(2)
+    FakeSocket.instances[1].serverOpen()
+    expect(emitted).toEqual(['connected', 'disconnected', 'connected', 'reconnected'])
+    s.stop()
+  })
+
+  it('doubles the delay per failed attempt, caps at 5 minutes, and emits fallback after 5 failures', async () => {
+    const { s, emitted } = stream()
+    s.start()
+    await flush()
+    const delays: number[] = []
+    let last = Date.now()
+    for (let i = 0; i < 7; i++) {
+      FakeSocket.instances.at(-1)!.serverClose(1006)
+      const before = FakeSocket.instances.length
+      while (FakeSocket.instances.length === before) {
+        await vi.advanceTimersByTimeAsync(1_000)
+      }
+      delays.push(Date.now() - last)
+      last = Date.now()
+    }
+    expect(delays[0]).toBeGreaterThanOrEqual(5_000)
+    expect(delays[1]).toBeGreaterThanOrEqual(10_000)
+    expect(delays[2]).toBeGreaterThanOrEqual(20_000)
+    expect(Math.max(...delays)).toBeLessThanOrEqual(301_000)
+    expect(emitted.filter(e => e === 'fallback')).toHaveLength(1)
+    FakeSocket.instances.at(-1)!.serverOpen()
+    expect(emitted.at(-1)).toBe('connected')
+    s.stop()
+  })
+
+  it('emits authError when the token fetch says the session expired, then keeps retrying', async () => {
+    const getUrl = vi.fn(async () => {
+      throw new SessionExpiredError('gone')
+    })
+    const { s, emitted } = stream(getUrl)
+    s.start()
+    await flush()
+    expect(emitted).toEqual(['authError'])
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(getUrl).toHaveBeenCalledTimes(2)
+    s.stop()
+  })
+
+  it('reconnect() closes the current socket and reconnects immediately', async () => {
+    const { s, getUrl } = stream()
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverOpen()
+    s.reconnect()
+    await flush()
+    expect(FakeSocket.instances[0].closed).toBe(true)
+    expect(FakeSocket.instances).toHaveLength(2)
+    expect(getUrl).toHaveBeenCalledTimes(2)
+    s.stop()
+  })
+
+  it('stop() closes the socket and suppresses reconnects', async () => {
+    const { s } = stream()
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverOpen()
+    s.stop()
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(FakeSocket.instances).toHaveLength(1)
+    expect(FakeSocket.instances[0].closed).toBe(true)
+  })
+})

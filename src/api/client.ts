@@ -26,6 +26,7 @@ export const LOGIN_POST_PATH = '/web/Default.aspx'
 export const IDENTITIES_PATH = '/web/api/identities'
 export const SYSTEMS_PATH = '/web/api/systems/systems'
 export const DEVICES_PATH = '/web/api/devices'
+export const WEBSOCKET_TOKEN_PATH = '/web/api/websockets/token'
 export const BATCH_SIZE = 50
 export const KEEP_ALIVE_INTERVAL_MS = 60_000
 
@@ -353,6 +354,21 @@ export class AlarmDotComClient extends EventEmitter {
   async disarm(partitionId: string): Promise<void> {
     await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, { method: 'POST', json: DISARM_BODY }))
     this.logger.info(`Sent disarm to partition ${partitionId}`)
+  }
+
+  /** Fetch a one-shot websocket token and build the connection URL. */
+  async getWebSocketUrl(): Promise<string> {
+    const res = await this.withSession(() => this.http.request(WEBSOCKET_TOKEN_PATH, { accept: 'json' }))
+    const body = res.body as { value?: string, metaData?: { endpoint?: string } } | null
+    const token = body?.value
+    const endpoint = body?.metaData?.endpoint
+    if (!token || !endpoint) {
+      throw new UnexpectedResponseError('Alarm.com websocket token response was missing the token or endpoint', { url: res.url })
+    }
+    const url = new URL(endpoint)
+    url.pathname = '/'
+    url.searchParams.set('auth', token)
+    return url.toString()
   }
 }
 
