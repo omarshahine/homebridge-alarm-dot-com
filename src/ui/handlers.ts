@@ -16,6 +16,7 @@ export interface UiDeps {
   fetch?: FetchLike
   logger?: Logger
   hostname?: string
+  deviceName?: string
   now?: () => number
 }
 
@@ -63,7 +64,7 @@ export class UiHandlers {
   }
 
   get deviceName(): string {
-    return `Homebridge (${this.deps.hostname ?? osHostname()})`
+    return this.deps.deviceName ?? `Homebridge (${this.deps.hostname ?? osHostname()})`
   }
 
   async status(payload: { username?: string }): Promise<StatusResponse> {

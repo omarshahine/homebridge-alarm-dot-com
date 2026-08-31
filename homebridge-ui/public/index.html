@@ -45,6 +45,7 @@
   $('password').value = config.password || ''
 
   function show(id, on) { $(id).hidden = !on }
+  function esc(s) { const d = document.createElement('div'); d.textContent = String(s); return d.innerHTML }
   function fail(error) {
     homebridge.hideSpinner()
     homebridge.toast.error(error && error.message ? error.message : String(error), 'Alarm.com')
@@ -55,7 +56,7 @@
     const status = await homebridge.request('/status', { username })
     if (status.signedIn) {
       const when = status.enrolledAt ? new Date(status.enrolledAt).toLocaleDateString() : ''
-      $('status').innerHTML = `<span class="text-success">Signed in</span> as <strong>${username}</strong> · trusted device "${status.deviceName}"${when ? ' · enrolled ' + when : ''}`
+      $('status').innerHTML = `<span class="text-success">Signed in</span> as <strong>${esc(username)}</strong> · trusted device "${esc(status.deviceName)}"${when ? ' · enrolled ' + when : ''}`
       $('signin').textContent = 'Test connection'
       show('forget', true)
     } else {
@@ -77,7 +78,7 @@
     show('otp-method', false)
     show('otp-form', false)
     show('cred-form', true)
-    $('result').innerHTML = `Connected to <strong>${summary.systemName}</strong>: ${summary.partitions} partition(s), ${summary.sensors} sensor(s). Restart Homebridge to load them.`
+    $('result').innerHTML = `Connected to <strong>${esc(summary.systemName)}</strong>: ${summary.partitions} partition(s), ${summary.sensors} sensor(s). Restart Homebridge to load them.`
     show('result', true)
     homebridge.toast.success('Signed in to Alarm.com', 'Alarm.com')
     refreshStatus().catch(fail)

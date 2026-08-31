@@ -81,54 +81,63 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     const config = this.config
-    const storagePath = this.deps.storagePath ?? this.api.user.storagePath()
-    this.authStore = new AuthStore(storagePath)
-    let stored = await this.authStore.load(config.username)
-    if (!stored && config.twoFactorToken) {
-      stored = await this.authStore.save(config.username, { token: config.twoFactorToken, deviceName: `Homebridge (${hostname()})` })
-      this.log.info('Imported the two-factor token from config into auth.json')
+    try {
+      const storagePath = this.deps.storagePath ?? this.api.user.storagePath()
+      this.authStore = new AuthStore(storagePath)
+      let stored = await this.authStore.load(config.username)
+      if (!stored && config.twoFactorToken) {
+        stored = await this.authStore.save(config.username, { token: config.twoFactorToken, deviceName: `Homebridge (${hostname()})` })
+        this.log.info('Imported the two-factor token from config into auth.json')
+      }
+
+      const client = new AlarmDotComClient({
+        username: config.username,
+        password: config.password,
+        twoFactorToken: stored?.token,
+        fetch: this.deps.fetch,
+        logger: this.logger,
+        userAgent: USER_AGENT,
+        onTwoFactorTokenChange: (token) => {
+          void this.authStore?.save(config.username, { token }).catch(err => this.log.warn(`Could not save rotated two-factor token: ${describeError(err)}`))
+        },
+      })
+      this.client = client
+      client.on('contextReloaded', () => {
+        if (this.stream && !this.stream.connected) {
+          this.stream.reconnect()
+        }
+      })
+      client.on('sessionRenewed', () => this.log.info('Alarm.com session renewed'))
+
+      const loggedIn = await this.loginWithRetry(client)
+      if (!loggedIn || this.stopped) {
+        return
+      }
+      await this.reconcile()
+      client.startSessionUpkeep()
+
+      this.stream = new EventStream({
+        getUrl: () => client.getWebSocketUrl(),
+        logger: this.logger,
+        WebSocketImpl: this.deps.WebSocketImpl,
+      })
+      this.stream.on('event', (event: DeviceEvent) => this.handleEvent(event))
+      this.stream.on('connected', () => this.stopPolling())
+      this.stream.on('reconnected', () => {
+        void this.reconcile()
+      })
+      this.stream.on('fallback', () => this.startPolling())
+      this.stream.on('authError', (error: unknown) => this.log.warn(`Live updates could not authenticate: ${describeError(error)}`))
+      this.stream.start()
+
+      this.reconcileTimer = setInterval(() => {
+        void this.reconcile()
+      }, config.reconcileIntervalMinutes * 60_000)
+      this.reconcileTimer.unref()
+    } catch (error) {
+      this.log.error(`Alarm.com plugin failed to start: ${describeError(error)}`)
+      this.setAllFault(true)
     }
-
-    const client = new AlarmDotComClient({
-      username: config.username,
-      password: config.password,
-      twoFactorToken: stored?.token,
-      fetch: this.deps.fetch,
-      logger: this.logger,
-      userAgent: USER_AGENT,
-      onTwoFactorTokenChange: (token) => {
-        void this.authStore?.save(config.username, { token }).catch(err => this.log.warn(`Could not save rotated two-factor token: ${describeError(err)}`))
-      },
-    })
-    this.client = client
-    client.on('contextReloaded', () => this.stream?.reconnect())
-    client.on('sessionRenewed', () => this.log.info('Alarm.com session renewed'))
-
-    const loggedIn = await this.loginWithRetry(client)
-    if (!loggedIn || this.stopped) {
-      return
-    }
-    await this.reconcile()
-    client.startSessionUpkeep()
-
-    this.stream = new EventStream({
-      getUrl: () => client.getWebSocketUrl(),
-      logger: this.logger,
-      WebSocketImpl: this.deps.WebSocketImpl,
-    })
-    this.stream.on('event', (event: DeviceEvent) => this.handleEvent(event))
-    this.stream.on('connected', () => this.stopPolling())
-    this.stream.on('reconnected', () => {
-      void this.reconcile()
-    })
-    this.stream.on('fallback', () => this.startPolling())
-    this.stream.on('authError', (error: unknown) => this.log.warn(`Live updates could not authenticate: ${describeError(error)}`))
-    this.stream.start()
-
-    this.reconcileTimer = setInterval(() => {
-      void this.reconcile()
-    }, config.reconcileIntervalMinutes * 60_000)
-    this.reconcileTimer.unref()
   }
 
   shutdown(): void {
@@ -155,7 +164,6 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     try {
       const snapshot = await this.client.getSnapshot()
       this.applySnapshot(snapshot)
-      this.setAllFault(false)
     } catch (error) {
       this.log.error(`Could not refresh Alarm.com devices: ${describeError(error)}`)
       this.setAllFault(true)
@@ -274,6 +282,11 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     if (!handler) {
       this.logger.debug(`Event ${event.eventType} for unknown device ${event.deviceId}; scheduling a full refresh`)
       this.scheduleReconcile(UNKNOWN_DEVICE_RECONCILE_DELAY_MS)
+      return
+    }
+    if (handler instanceof SensorAccessory && handler.sensorKind === 'water') {
+      // Water sensors have no confirmed event codes; any frame triggers a single-device REST fetch.
+      this.scheduleRefresh(handler)
       return
     }
     const carriesState = event.partitionState !== undefined || event.alarm !== undefined || event.sensorState !== undefined || event.bypassed !== undefined || event.tampered

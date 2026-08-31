@@ -59,6 +59,14 @@ describe('cli', () => {
     expect(await new AuthStore(storage).load('user@example.com')).toMatchObject({ token: 'NEWTOKEN', deviceName: 'Homebridge (bridge)' })
   })
 
+  it('honours --device-name when enrolling', async () => {
+    const fake = createFakeFetch(enrollmentRoutes())
+    const { io } = scriptedIo({ password: 'pw', code: '123456' })
+    const code = await runCli(['login', '--username', 'user@example.com', '--method', 'app', '--storage-path', storage, '--device-name', 'My Bridge'], { io, fetch: fake.fetch, hostname: 'bridge' })
+    expect(code).toBe(EXIT.OK)
+    expect(await new AuthStore(storage).load('user@example.com')).toMatchObject({ token: 'NEWTOKEN', deviceName: 'My Bridge' })
+  })
+
   it('prompts for username, password, and method when not given', async () => {
     const fake = createFakeFetch(enrollmentRoutes())
     const { io } = scriptedIo({ username: 'user@example.com', password: 'pw', choose: '1', code: '123456' })

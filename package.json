@@ -3,7 +3,7 @@
   "name": "homebridge-alarm-dot-com",
   "type": "module",
   "version": "0.1.0",
-  "description": "Homebridge plugin for Alarm.com security systems, exposing partitions, sensors, locks, and garage doors to HomeKit.",
+  "description": "Homebridge plugin for Alarm.com security systems with first-class two-factor authentication, exposing partitions and sensors to HomeKit.",
   "license": "MIT",
   "author": {
     "name": "Omar Shahine",

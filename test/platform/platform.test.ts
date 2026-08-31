@@ -10,7 +10,7 @@ import { createFakeFetch } from '../helpers/fake-fetch.js'
 import { fakeHomebridge } from '../helpers/fake-homebridge.js'
 import { FakeSocket } from '../helpers/fake-socket.js'
 import { fixture } from '../helpers/fixtures.js'
-import { hap } from '../helpers/hap.js'
+import { hap, value } from '../helpers/hap.js'
 import { LOGIN_PATH, standardRoutes } from '../helpers/routes.js'
 
 let storage: string
@@ -27,6 +27,7 @@ function routesWithSocket(extra = standardRoutes()) {
     { path: '/web/api/websockets/token', reply: { json: { value: 'TOK', metaData: { endpoint: 'wss://webskt.alarm.com:8443' }, errors: [] }, headers: { 'content-type': 'application/json' } } },
     { path: '/web/KeepAlive.aspx', reply: { text: 'OK' } },
     { path: '/web/api/devices/sensors/103238342-2', reply: { json: { data: fixture<{ data: unknown[] }>('sensors.json').data[0] } } },
+    { path: '/web/api/devices/waterSensors/103238342-9', reply: { json: { data: fixture<{ data: unknown[] }>('water-sensors.json').data[0] } } },
   )
   return extra
 }
@@ -101,6 +102,45 @@ describe('alarmDotComPlatform', () => {
     expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/username or password/i))
     await vi.advanceTimersByTimeAsync(3_600_000)
     expect(calls.filter(c => c.method === 'POST' && c.url.pathname === LOGIN_PATH)).toHaveLength(1)
+  })
+
+  it('preserves a per-device StatusFault across reconciles', async () => {
+    const { platform, registered } = await boot()
+    const smoke = registered.find(a => a.displayName === 'Hall Smoke')!
+    expect(smoke.getService(hap.Service.SmokeSensor)!.getCharacteristic(hap.Characteristic.StatusFault).value).toBe(1)
+
+    await platform.reconcile()
+    expect(smoke.getService(hap.Service.SmokeSensor)!.getCharacteristic(hap.Characteristic.StatusFault).value).toBe(1)
+    platform.shutdown()
+  })
+
+  it('always schedules a single-device refresh for water sensor frames instead of trusting event codes', async () => {
+    const { platform, registered, calls } = await boot()
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const laundry = registered.find(a => a.displayName === 'Laundry Leak')!
+    const before = value(laundry.getService(hap.Service.LeakSensor)!, hap.Characteristic.LeakDetected)
+    socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 9, EventType: 15, EventValue: 0 })
+    expect(value(laundry.getService(hap.Service.LeakSensor)!, hap.Characteristic.LeakDetected)).toBe(before)
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(calls.some(c => c.url.pathname === '/web/api/devices/waterSensors/103238342-9')).toBe(true)
+    platform.shutdown()
+  })
+
+  it('reconnects a healthy stream on contextReloaded only when disconnected', async () => {
+    const { platform } = await boot()
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const client = (platform as any).client
+    client.emit('contextReloaded')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(FakeSocket.instances).toHaveLength(1)
+
+    socket.serverClose(1006)
+    client.emit('contextReloaded')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(FakeSocket.instances).toHaveLength(2)
+    platform.shutdown()
   })
 
   it('persists rotated tokens and seeds auth.json from config.twoFactorToken', async () => {

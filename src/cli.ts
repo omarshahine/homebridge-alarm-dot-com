@@ -40,7 +40,7 @@ export const EXIT = {
 } as const
 
 const USAGE = `Usage:
-  ${PLUGIN_NAME} login  [--username <u>] [--method app|sms|email] [--storage-path <dir>]
+  ${PLUGIN_NAME} login  [--username <u>] [--method app|sms|email] [--storage-path <dir>] [--device-name <name>]
   ${PLUGIN_NAME} logout [--username <u>] [--storage-path <dir>]
 
 Enrols this machine as a trusted Alarm.com device so Homebridge never needs a code again.
@@ -55,6 +55,7 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
     'username': { type: 'string' as const },
     'method': { type: 'string' as const },
     'storage-path': { type: 'string' as const },
+    'device-name': { type: 'string' as const },
     'help': { type: 'boolean' as const, short: 'h' },
     'version': { type: 'boolean' as const, short: 'v' },
   }
@@ -77,7 +78,8 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   }
 
   const storagePath = (typeof parsed.values['storage-path'] === 'string' ? parsed.values['storage-path'] : undefined) ?? deps.defaultStoragePath ?? process.env.HOMEBRIDGE_STORAGE_PATH ?? join(homedir(), '.homebridge')
-  const handlers = new UiHandlers({ storagePath, fetch: deps.fetch, hostname: deps.hostname })
+  const deviceNameArg = typeof parsed.values['device-name'] === 'string' ? parsed.values['device-name'] : undefined
+  const handlers = new UiHandlers({ storagePath, fetch: deps.fetch, hostname: deps.hostname, deviceName: deviceNameArg })
   const usernameArg = typeof parsed.values.username === 'string' ? parsed.values.username : undefined
   const username = usernameArg?.trim() || await io.prompt('Alarm.com username: ')
 
@@ -101,7 +103,7 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
       await handlers.requestCode({ sessionId: login.sessionId, method: chosen.method })
       io.out(`Code sent (${chosen.label}).`)
     }
-    const code = (await io.prompt('Verification code: ')).trim()
+    const code = (await io.promptHidden('Verification code: ')).trim()
     const done = await handlers.verify({ sessionId: login.sessionId, method: chosen.method, code })
     io.out(`Enrolled "${handlers.deviceName}". Connected to ${done.summary.systemName}: ${done.summary.partitions} partition(s), ${done.summary.sensors} sensor(s).`)
     io.out(`Token saved to ${join(storagePath, 'homebridge-alarm-dot-com', 'auth.json')}. Restart Homebridge.`)
