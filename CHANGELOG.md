@@ -1,5 +1,16 @@
 # Changelog
 
-## Unreleased
+All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-- Initial repository scaffold.
+## [Unreleased]
+
+## [0.1.0] - 2026-08-31
+
+### Added
+
+- Alarm.com login with two-factor enrollment (authenticator app, SMS, email) from the Homebridge UI or `npx homebridge-alarm-dot-com login`.
+- Trusted-device token persistence with automatic rotation handling.
+- Single long-lived session with keep-alive and context reload; re-login only on 401/403.
+- WebSocket live updates with reconnect backoff and polling fallback.
+- Security System accessory per partition with Stay, Away, Night, and Off; alarm-triggered state; per-mode arming options with silent arming on by default.
+- Contact, motion, glass-break, smoke, carbon monoxide, and leak sensor accessories with battery, fault, tamper, and bypass status.
