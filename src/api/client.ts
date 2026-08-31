@@ -3,7 +3,7 @@ import type { Identity, Logger, LoginResult, TwoFactorStatus } from './types.js'
 
 import { EventEmitter } from 'node:events'
 
-import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, OtpRequiredError, UnexpectedResponseError, ValidationError } from './errors.js'
+import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, OtpRequiredError, SessionExpiredError, UnexpectedResponseError, ValidationError } from './errors.js'
 import { HttpSession, TWO_FACTOR_COOKIE } from './http.js'
 import { parseLoginForm } from './login-page.js'
 import { parseIdentity, parseTwoFactorStatus } from './parsers.js'
@@ -23,6 +23,7 @@ export interface ClientOptions {
 export const LOGIN_PAGE_PATH = '/login'
 export const LOGIN_POST_PATH = '/web/Default.aspx'
 export const IDENTITIES_PATH = '/web/api/identities'
+export const KEEP_ALIVE_INTERVAL_MS = 60_000
 
 export function twoFactorPath(identityId: string): string {
   return `/web/api/engines/twoFactorAuthentication/twoFactorAuthentications/${identityId}`
@@ -35,6 +36,9 @@ export class AlarmDotComClient extends EventEmitter {
   protected readonly logger: Logger
   protected readonly options: ClientOptions
   private loggedIn = false
+  private loginInFlight?: Promise<LoginResult>
+  private keepAliveTimer?: NodeJS.Timeout
+  private reloadTimer?: NodeJS.Timeout
 
   constructor(options: ClientOptions) {
     super()
@@ -176,4 +180,102 @@ export class AlarmDotComClient extends EventEmitter {
     this.loggedIn = true
     return { identity, twoFactor: this.twoFactor }
   }
+
+  /** Log in if there is no usable session. Concurrent callers share one login. */
+  async ensureLoggedIn(): Promise<void> {
+    if (this.loggedIn) {
+      return
+    }
+    await this.relogin()
+  }
+
+  private relogin(): Promise<LoginResult> {
+    if (!this.loginInFlight) {
+      this.loginInFlight = this.login().finally(() => {
+        this.loginInFlight = undefined
+      })
+    }
+    return this.loginInFlight
+  }
+
+  /**
+   * Run an authenticated call. If Alarm.com says the session is gone (401/403),
+   * sign in again exactly once and retry the call once.
+   */
+  async withSession<T>(fn: () => Promise<T>): Promise<T> {
+    await this.ensureLoggedIn()
+    try {
+      return await fn()
+    } catch (error) {
+      if (!(error instanceof SessionExpiredError)) {
+        throw error
+      }
+      this.logger.warn('Alarm.com session expired; signing in again')
+      this.loggedIn = false
+      await this.relogin()
+      this.emit('sessionRenewed')
+      return await fn()
+    }
+  }
+
+  startSessionUpkeep(): void {
+    this.stopSessionUpkeep()
+    const reloadEveryMs = this.identity?.inactivityWarningTimeoutMs ?? 780_000
+    this.keepAliveTimer = setInterval(() => {
+      void this.keepAlive()
+    }, KEEP_ALIVE_INTERVAL_MS)
+    this.reloadTimer = setInterval(() => {
+      void this.reloadContext()
+    }, reloadEveryMs)
+    this.keepAliveTimer.unref()
+    this.reloadTimer.unref()
+  }
+
+  stopSessionUpkeep(): void {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer)
+    }
+    if (this.reloadTimer) {
+      clearInterval(this.reloadTimer)
+    }
+    this.keepAliveTimer = undefined
+    this.reloadTimer = undefined
+  }
+
+  async keepAlive(): Promise<void> {
+    if (!this.loggedIn || !this.identity) {
+      return
+    }
+    const path = `${this.identity.keepAliveUrl}?timestamp=${Math.floor(Date.now() / 1000)}`
+    try {
+      await this.withSession(() => this.http.request(path, { accept: 'json' }))
+    } catch (error) {
+      this.logger.warn(`Alarm.com keep-alive failed: ${describeError(error)}`)
+      this.emit('upkeepError', error)
+    }
+  }
+
+  async reloadContext(): Promise<void> {
+    if (!this.loggedIn || !this.identity) {
+      return
+    }
+    const path = `${IDENTITIES_PATH}/${this.identity.identityId}/reloadContext`
+    try {
+      await this.withSession(() => this.http.request(path, {
+        method: 'POST',
+        json: { included: [], meta: { transformer_version: '1.1' } },
+      }))
+      this.emit('contextReloaded')
+    } catch (error) {
+      this.logger.warn(`Alarm.com session refresh failed: ${describeError(error)}`)
+      this.emit('upkeepError', error)
+    }
+  }
+}
+
+export function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message
+  }
+  return String(error)
 }
