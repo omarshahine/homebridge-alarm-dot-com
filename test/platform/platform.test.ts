@@ -1,0 +1,112 @@
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { AuthStore } from '../../src/api/auth-store.js'
+import { AlarmDotComPlatform } from '../../src/platform/platform.js'
+import { createFakeFetch } from '../helpers/fake-fetch.js'
+import { fakeHomebridge } from '../helpers/fake-homebridge.js'
+import { FakeSocket } from '../helpers/fake-socket.js'
+import { fixture } from '../helpers/fixtures.js'
+import { hap } from '../helpers/hap.js'
+import { LOGIN_PATH, standardRoutes } from '../helpers/routes.js'
+
+let storage: string
+
+beforeEach(async () => {
+  vi.useFakeTimers()
+  FakeSocket.reset()
+  storage = await mkdtemp(join(tmpdir(), 'adc-platform-'))
+})
+afterEach(() => vi.useRealTimers())
+
+function routesWithSocket(extra = standardRoutes()) {
+  extra.push(
+    { path: '/web/api/websockets/token', reply: { json: { value: 'TOK', metaData: { endpoint: 'wss://webskt.alarm.com:8443' }, errors: [] }, headers: { 'content-type': 'application/json' } } },
+    { path: '/web/KeepAlive.aspx', reply: { text: 'OK' } },
+    { path: '/web/api/devices/sensors/103238342-2', reply: { json: { data: fixture<{ data: unknown[] }>('sensors.json').data[0] } } },
+  )
+  return extra
+}
+
+async function boot(config: Record<string, unknown> = {}, routes = routesWithSocket()) {
+  const fake = createFakeFetch(routes)
+  const hb = fakeHomebridge(storage)
+  const platform = new AlarmDotComPlatform(hb.log, { platform: 'AlarmDotCom', username: 'user@example.com', password: 'pw', ...config } as any, hb.api, { fetch: fake.fetch, WebSocketImpl: FakeSocket as any })
+  await platform.start()
+  await vi.advanceTimersByTimeAsync(0)
+  return { platform, ...hb, ...fake }
+}
+
+describe('alarmDotComPlatform', () => {
+  it('registers partition and supported sensors, skipping the key fob', async () => {
+    const { registered, log } = await boot()
+    expect(registered.map(a => a.displayName).sort()).toEqual(['Front Door', 'Hall Smoke', 'Home', 'Laundry Leak', 'Living Room Motion'])
+    expect(log.info).toHaveBeenCalledWith(expect.stringContaining('Key Fob'))
+  })
+
+  it('honours ignoredDevices and restores cached accessories without duplicates', async () => {
+    const first = await boot({ ignoredDevices: ['103238342-4'] })
+    expect(first.registered.map(a => a.displayName)).not.toContain('Hall Smoke')
+    first.platform.shutdown()
+
+    const fake = createFakeFetch(routesWithSocket())
+    const hb = fakeHomebridge(storage)
+    const platform = new AlarmDotComPlatform(hb.log, { platform: 'AlarmDotCom', username: 'user@example.com', password: 'pw' } as any, hb.api, { fetch: fake.fetch, WebSocketImpl: FakeSocket as any })
+    for (const cached of first.registered) {
+      platform.configureAccessory(cached)
+    }
+    await platform.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(hb.api.registerPlatformAccessories).toHaveBeenCalledTimes(1)
+    expect((hb.api.registerPlatformAccessories as any).mock.calls[0][2].map((a: any) => a.displayName)).toEqual(['Hall Smoke'])
+    platform.shutdown()
+  })
+
+  it('applies websocket events to accessories and refreshes on unmapped events', async () => {
+    const { platform, registered, calls } = await boot()
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, EventType: 15, EventValue: 0 })
+    const door = registered.find(a => a.displayName === 'Front Door')!
+    expect(door.getService(hap.Service.ContactSensor)!.getCharacteristic(hap.Characteristic.ContactSensorState).value).toBe(1)
+    socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, EventType: 100, EventValue: 0 })
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(calls.some(c => c.url.pathname === '/web/api/devices/sensors/103238342-2')).toBe(true)
+    platform.shutdown()
+  })
+
+  it('reconciles after a websocket reconnect', async () => {
+    const { platform, calls } = await boot()
+    const before = calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length
+    FakeSocket.instances[0].serverOpen()
+    FakeSocket.instances[0].serverClose(1006)
+    await vi.advanceTimersByTimeAsync(10_000)
+    FakeSocket.instances[1].serverOpen()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length).toBe(before + 1)
+    platform.shutdown()
+  })
+
+  it('logs a remedy and stops on invalid credentials', async () => {
+    const { log, registered, calls } = await boot({}, routesWithSocket(standardRoutes({ loginRedirect: '/web/Default.aspx?m=login_fail' })))
+    expect(registered).toHaveLength(0)
+    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/username or password/i))
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(calls.filter(c => c.method === 'POST' && c.url.pathname === LOGIN_PATH)).toHaveLength(1)
+  })
+
+  it('persists rotated tokens and seeds auth.json from config.twoFactorToken', async () => {
+    const routes = routesWithSocket(standardRoutes({ sessionCookies: ['afg=AFGKEY; path=/', 'twoFactorAuthenticationId=ROTATED; path=/'] }))
+    const { platform } = await boot({ twoFactorToken: 'SEED' }, routes)
+    let stored = await new AuthStore(storage).load('user@example.com')
+    for (let i = 0; i < 50 && stored?.token !== 'ROTATED'; i++) {
+      await vi.advanceTimersByTimeAsync(10)
+      stored = await new AuthStore(storage).load('user@example.com')
+    }
+    expect(stored?.token).toBe('ROTATED')
+    platform.shutdown()
+  })
+})
