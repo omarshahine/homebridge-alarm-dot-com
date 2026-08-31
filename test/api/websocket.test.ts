@@ -109,6 +109,20 @@ describe('eventStream', () => {
     s.stop()
   })
 
+  it('reports the downtime in milliseconds with the reconnected event', async () => {
+    const { s } = stream()
+    const downs: number[] = []
+    s.on('reconnected', (ms: number) => downs.push(ms))
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverOpen()
+    FakeSocket.instances[0].serverClose(1006)
+    await vi.advanceTimersByTimeAsync(12_000)
+    FakeSocket.instances[1].serverOpen()
+    expect(downs).toEqual([12_000])
+    s.stop()
+  })
+
   it('doubles the delay per failed attempt, caps at 5 minutes, and emits fallback after 5 failures', async () => {
     const { s, emitted } = stream()
     s.start()

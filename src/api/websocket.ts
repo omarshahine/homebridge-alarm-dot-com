@@ -85,6 +85,7 @@ export class EventStream extends EventEmitter {
   private stopped = true
   private opened = false
   private everConnected = false
+  private lastDisconnectAt?: number
   private failures = 0
   private fallbackAnnounced = false
   private reconnectImmediately = false
@@ -162,10 +163,16 @@ export class EventStream extends EventEmitter {
       this.fallbackAnnounced = false
       const isReconnect = this.everConnected
       this.everConnected = true
-      this.logger.info(isReconnect ? 'Alarm.com live updates reconnected' : 'Alarm.com live updates connected')
-      this.emit('connected')
       if (isReconnect) {
-        this.emit('reconnected')
+        // Alarm.com drops idle sockets every few minutes; routine reconnects
+        // are normal operation and stay out of the info log.
+        const downMs = this.lastDisconnectAt ? Date.now() - this.lastDisconnectAt : 0
+        this.logger.debug(`Alarm.com live updates reconnected after ${Math.round(downMs / 1000)}s`)
+        this.emit('connected')
+        this.emit('reconnected', downMs)
+      } else {
+        this.logger.info('Alarm.com live updates connected')
+        this.emit('connected')
       }
     })
     socket.addEventListener('message', (event: { data: unknown }) => {
@@ -184,6 +191,9 @@ export class EventStream extends EventEmitter {
       this.socket = undefined
       const wasOpen = this.opened
       this.opened = false
+      if (wasOpen) {
+        this.lastDisconnectAt = Date.now()
+      }
       if (this.stopped) {
         return
       }

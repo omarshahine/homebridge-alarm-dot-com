@@ -84,15 +84,23 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
-  it('reconciles after a websocket reconnect', async () => {
+  it('reconciles after a long websocket outage but not after a routine idle-drop reconnect', async () => {
     const { platform, calls } = await boot()
-    const before = calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length
+    const systemCalls = () => calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length
+    const before = systemCalls()
+
     FakeSocket.instances[0].serverOpen()
     FakeSocket.instances[0].serverClose(1006)
     await vi.advanceTimersByTimeAsync(10_000)
     FakeSocket.instances[1].serverOpen()
     await vi.advanceTimersByTimeAsync(0)
-    expect(calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length).toBe(before + 1)
+    expect(systemCalls()).toBe(before)
+
+    FakeSocket.instances[1].serverClose(1006)
+    await vi.advanceTimersByTimeAsync(45_000)
+    FakeSocket.instances[2].serverOpen()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(systemCalls()).toBe(before + 1)
     platform.shutdown()
   })
 

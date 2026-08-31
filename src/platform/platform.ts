@@ -27,6 +27,7 @@ export interface PlatformDeps {
 export const LOGIN_RETRY_SCHEDULE_MS = [30_000, 60_000, 120_000, 300_000, 600_000]
 export const UNKNOWN_DEVICE_RECONCILE_DELAY_MS = 30_000
 export const SINGLE_DEVICE_REFRESH_DELAY_MS = 2_000
+export const RECONCILE_AFTER_DOWNTIME_MS = 30_000
 
 type Handler = PartitionAccessory | SensorAccessory
 
@@ -123,8 +124,14 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       })
       this.stream.on('event', (event: DeviceEvent) => this.handleEvent(event))
       this.stream.on('connected', () => this.stopPolling())
-      this.stream.on('reconnected', () => {
-        void this.reconcile()
+      this.stream.on('reconnected', (downMs: number) => {
+        // Routine idle-drop reconnects leave a gap too short to have missed
+        // anything; the periodic reconcile covers drift. Only a real outage
+        // warrants an immediate full refresh.
+        if (downMs >= RECONCILE_AFTER_DOWNTIME_MS) {
+          this.log.info(`Live updates were down for ${Math.round(downMs / 1000)}s; refreshing all devices`)
+          void this.reconcile()
+        }
       })
       this.stream.on('fallback', () => this.startPolling())
       this.stream.on('authError', (error: unknown) => this.log.warn(`Live updates could not authenticate: ${describeError(error)}`))
