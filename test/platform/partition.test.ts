@@ -1,0 +1,114 @@
+import type { Partition } from '../../src/api/types.js'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { ArmingOption, PartitionState, silentLogger } from '../../src/api/types.js'
+import { DEFAULT_ARMING_MODES } from '../../src/platform/config.js'
+import { HAP_SECURITY } from '../../src/platform/mapping.js'
+import { PartitionAccessory } from '../../src/platform/partition.js'
+import { hap, makeAccessory, value } from '../helpers/hap.js'
+
+function partition(overrides: Partial<Partition> = {}): Partition {
+  return {
+    id: '1-1',
+    name: 'Home',
+    state: PartitionState.Disarmed,
+    desiredState: PartitionState.Disarmed,
+    hasActiveAlarm: false,
+    needsClearIssuesPrompt: false,
+    isMalfunctioning: false,
+    hideForceBypass: false,
+    armingOptions: { stay: [ArmingOption.SilentArming], away: [ArmingOption.SilentArming], night: [ArmingOption.SilentArming, ArmingOption.NightArming] },
+    supportsNightArming: true,
+    ...overrides,
+  }
+}
+
+function build(overrides: Partial<Partition> = {}) {
+  const client = { arm: vi.fn(async () => {}), disarm: vi.fn(async () => {}) }
+  const accessory = makeAccessory('Home', '1-1')
+  const handler = new PartitionAccessory({ hap, log: silentLogger, client, armingModes: DEFAULT_ARMING_MODES }, accessory, partition(overrides))
+  const service = accessory.getService(hap.Service.SecuritySystem)!
+  return { client, accessory, handler, service }
+}
+
+beforeEach(() => vi.useFakeTimers())
+afterEach(() => vi.useRealTimers())
+
+describe('partitionAccessory', () => {
+  it('creates a SecuritySystem service with info and initial state', () => {
+    const { accessory, service } = build({ state: PartitionState.ArmedStay })
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.STAY_ARM)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.STAY_ARM)
+    expect(service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).props.validValues).toEqual([0, 1, 2, 3])
+    const info = accessory.getService(hap.Service.AccessoryInformation)!
+    expect(value(info, hap.Characteristic.Manufacturer)).toBe('Alarm.com')
+    expect(value(info, hap.Characteristic.SerialNumber)).toBe('1-1')
+    expect(accessory.context).toMatchObject({ id: '1-1', kind: 'partition' })
+  })
+
+  it('omits NIGHT_ARM when the panel does not support it', () => {
+    const { service } = build({ supportsNightArming: false })
+    expect(service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).props.validValues).toEqual([0, 1, 3])
+  })
+
+  it('reflects alarms and faults on update', () => {
+    const { handler, service } = build()
+    handler.update(partition({ state: PartitionState.ArmedAway, hasActiveAlarm: true, needsClearIssuesPrompt: true }))
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.AWAY_ARM)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    handler.update(partition({ state: PartitionState.Unknown }))
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+  })
+
+  it('arms with the configured options and keeps the optimistic target until the panel confirms', async () => {
+    const { client, handler, service } = build()
+    await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    expect(client.arm).toHaveBeenCalledWith(expect.objectContaining({ id: '1-1' }), 'away', DEFAULT_ARMING_MODES.away)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.AWAY_ARM)
+    handler.update(partition({ state: PartitionState.Disarmed }))
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.AWAY_ARM)
+    handler.update(partition({ state: PartitionState.ArmedAway }))
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.AWAY_ARM)
+    handler.update(partition({ state: PartitionState.Disarmed }))
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+  })
+
+  it('reverts a stale optimistic target after the TTL', async () => {
+    const { handler, service } = build()
+    await handler.setTargetState(HAP_SECURITY.STAY_ARM)
+    vi.advanceTimersByTime(61_000)
+    handler.update(partition({ state: PartitionState.Disarmed }))
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+  })
+
+  it('disarms and maps night to the night mode', async () => {
+    const { client, handler } = build()
+    await handler.setTargetState(HAP_SECURITY.DISARMED)
+    expect(client.disarm).toHaveBeenCalledWith('1-1')
+    await handler.setTargetState(HAP_SECURITY.NIGHT_ARM)
+    expect(client.arm).toHaveBeenLastCalledWith(expect.anything(), 'night', DEFAULT_ARMING_MODES.night)
+  })
+
+  it('throws a HapStatusError and drops the optimistic target when the command fails', async () => {
+    const { client, handler, service } = build()
+    client.arm.mockRejectedValueOnce(new Error('boom'))
+    await expect(handler.setTargetState(HAP_SECURITY.AWAY_ARM)).rejects.toBeInstanceOf(hap.HapStatusError)
+    handler.update(partition({ state: PartitionState.Disarmed }))
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+  })
+
+  it('applies websocket events', () => {
+    const { handler, service } = build()
+    handler.applyEvent({ deviceId: '1-1', eventType: 10, partitionState: PartitionState.ArmedAway })
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.AWAY_ARM)
+    handler.applyEvent({ deviceId: '1-1', eventType: 1, alarm: 'triggered' })
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+    handler.applyEvent({ deviceId: '1-1', eventType: 238, alarm: 'cancelled' })
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.AWAY_ARM)
+    handler.applyEvent({ deviceId: '1-1', eventType: 8, partitionState: PartitionState.Disarmed })
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.DISARMED)
+  })
+})

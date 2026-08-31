@@ -40,7 +40,7 @@ export function partitionCurrentState(p: Pick<Partition, 'state' | 'hasActiveAla
 }
 
 export function validTargetStates(p: Pick<Partition, 'supportsNightArming'>): number[] {
-  const values = [HAP_SECURITY.STAY_ARM, HAP_SECURITY.AWAY_ARM]
+  const values: number[] = [HAP_SECURITY.STAY_ARM, HAP_SECURITY.AWAY_ARM]
   if (p.supportsNightArming) {
     values.push(HAP_SECURITY.NIGHT_ARM)
   }
