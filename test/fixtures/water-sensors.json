@@ -1,0 +1,10 @@
+{
+  "data": [
+    {
+      "id": "103238342-9",
+      "type": "devices/water-sensor",
+      "attributes": { "description": "Laundry Leak", "deviceType": null, "state": 5, "isBypassed": false, "isMalfunctioning": false, "lowBattery": false, "criticalBattery": true, "batteryLevelNull": 5 }
+    }
+  ],
+  "meta": { "transformer_version": "1.1" }
+}

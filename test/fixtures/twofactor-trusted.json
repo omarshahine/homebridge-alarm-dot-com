@@ -1,0 +1,19 @@
+{
+  "data": {
+    "id": 15672471,
+    "type": "twoFactorAuthentication/twoFactorAuthentication",
+    "attributes": {
+      "smsMobileNumber": { "mobileNumber": "2065551234", "country": "1" },
+      "email": "user@example.com",
+      "currentDeviceName": "Homebridge (bridge)",
+      "isCurrentDeviceTrusted": true,
+      "selectedTypeOf2FA": 1,
+      "enabledTwoFactorTypes": 1,
+      "valid2FAPermissions": [1, 2, 4],
+      "canReset2FA": false,
+      "showSuggestedSetup": false,
+      "canSkipSuggestedSetup": true
+    }
+  },
+  "meta": { "transformer_version": "1.1" }
+}

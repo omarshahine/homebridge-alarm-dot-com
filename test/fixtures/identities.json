@@ -1,0 +1,28 @@
+{
+  "data": [
+    {
+      "id": "15672471",
+      "type": "identity/identity",
+      "attributes": {
+        "timezone": "America/Los_Angeles",
+        "localizeTempUnitsToCelsius": false,
+        "hasTroubleConditionsService": true,
+        "applicationSessionProperties": {
+          "shouldTimeout": true,
+          "keepAliveUrl": "/web/KeepAlive.aspx",
+          "enableKeepAlive": true,
+          "logoutTimeoutMs": 900000,
+          "inactivityWarningTimeoutMs": 780000
+        }
+      },
+      "relationships": {
+        "selectedSystem": { "data": { "id": "13276704", "type": "systems/system" } },
+        "profile": { "data": { "id": "15672471", "type": "profile/profile" } }
+      }
+    }
+  ],
+  "included": [
+    { "id": "15672471", "type": "profile/profile", "attributes": { "loginEmailAddress": "user@example.com" } }
+  ],
+  "meta": { "transformer_version": "1.1" }
+}

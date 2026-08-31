@@ -1,0 +1,32 @@
+{
+  "data": [
+    {
+      "id": "103238342-1",
+      "type": "devices/partition",
+      "attributes": {
+        "description": "Home",
+        "partitionId": 1,
+        "state": 1,
+        "desiredState": 1,
+        "hasState": true,
+        "isMalfunctioning": false,
+        "hasActiveAlarm": false,
+        "needsClearIssuesPrompt": false,
+        "hideForceBypass": false,
+        "canBypassSensorWhenArmed": true,
+        "extendedArmingOptions": {
+          "Disarmed": [],
+          "ArmedStay": [0, 1, 2, 4],
+          "ArmedAway": [0, 1, 2, 4],
+          "ArmedNight": [0, 1, 2, 3, 4]
+        },
+        "invalidExtendedArmingOptions": { "ArmedStay": [], "ArmedAway": [], "ArmedNight": [] }
+      },
+      "relationships": {
+        "system": { "data": { "id": "13276704", "type": "systems/system" } },
+        "sensors": { "data": [{ "id": "103238342-2", "type": "devices/sensor" }] }
+      }
+    }
+  ],
+  "meta": { "transformer_version": "1.1" }
+}

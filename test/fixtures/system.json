@@ -1,0 +1,28 @@
+{
+  "data": {
+    "id": "13276704",
+    "type": "systems/system",
+    "attributes": {
+      "description": "Home",
+      "unitId": 103238342,
+      "supportsSecureArming": false,
+      "hasSnapShotCameras": false
+    },
+    "relationships": {
+      "partitions": { "data": [{ "id": "103238342-1", "type": "devices/partition" }], "meta": { "count": "1" } },
+      "sensors": {
+        "data": [
+          { "id": "103238342-2", "type": "devices/sensor" },
+          { "id": "103238342-3", "type": "devices/sensor" },
+          { "id": "103238342-4", "type": "devices/sensor" },
+          { "id": "103238342-5", "type": "devices/sensor" }
+        ],
+        "meta": { "count": "4" }
+      },
+      "waterSensors": { "data": [{ "id": "103238342-9", "type": "devices/water-sensor" }], "meta": { "count": "1" } },
+      "locks": { "data": [], "meta": { "count": "0" } },
+      "cameras": { "data": [], "meta": { "count": "0" } }
+    }
+  },
+  "meta": { "transformer_version": "1.1" }
+}

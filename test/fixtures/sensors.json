@@ -1,0 +1,25 @@
+{
+  "data": [
+    {
+      "id": "103238342-2",
+      "type": "devices/sensor",
+      "attributes": { "description": "Front Door", "deviceType": 1, "state": 1, "openClosedStatus": 2, "isBypassed": false, "isMalfunctioning": false, "lowBattery": false, "criticalBattery": false, "batteryLevelNull": 100 }
+    },
+    {
+      "id": "103238342-3",
+      "type": "devices/sensor",
+      "attributes": { "description": "Living Room Motion", "deviceType": 2, "state": 3, "isBypassed": false, "isMalfunctioning": false, "lowBattery": true, "criticalBattery": false, "batteryLevelNull": null }
+    },
+    {
+      "id": "103238342-4",
+      "type": "devices/sensor",
+      "attributes": { "description": "Hall Smoke", "deviceType": 5, "state": 1, "isBypassed": false, "isMalfunctioning": true, "lowBattery": false, "criticalBattery": false, "batteryLevelNull": 80 }
+    },
+    {
+      "id": "103238342-5",
+      "type": "devices/sensor",
+      "attributes": { "description": "Key Fob", "deviceType": 9, "state": 0, "isBypassed": false, "isMalfunctioning": false, "lowBattery": false, "criticalBattery": false, "batteryLevelNull": null }
+    }
+  ],
+  "meta": { "transformer_version": "1.1" }
+}

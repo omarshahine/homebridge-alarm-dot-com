@@ -1,0 +1,15 @@
+{
+  "data": {
+    "id": 15672471,
+    "type": "twoFactorAuthentication/twoFactorAuthentication",
+    "attributes": {
+      "email": "user@example.com",
+      "isCurrentDeviceTrusted": false,
+      "selectedTypeOf2FA": 0,
+      "enabledTwoFactorTypes": 0,
+      "showSuggestedSetup": true,
+      "canSkipSuggestedSetup": false
+    }
+  },
+  "meta": { "transformer_version": "1.1" }
+}
