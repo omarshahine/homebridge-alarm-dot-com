@@ -1,8 +1,9 @@
 import type { FetchLike } from './http.js'
-import type { DeviceSnapshot, Identity, JsonApiResource, Logger, LoginResult, Partition, Sensor, SensorKind, SystemInfo, TwoFactorStatus } from './types.js'
+import type { ArmMode, ArmOptions, DeviceSnapshot, Identity, JsonApiResource, Logger, LoginResult, Partition, Sensor, SensorKind, SystemInfo, TwoFactorStatus } from './types.js'
 
 import { EventEmitter } from 'node:events'
 
+import { buildArmBody, DISARM_BODY } from './arming.js'
 import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, NotAuthorizedError, OtpRequiredError, SessionExpiredError, UnexpectedResponseError, ValidationError } from './errors.js'
 import { HttpSession, TWO_FACTOR_COOKIE } from './http.js'
 import { parseLoginForm } from './login-page.js'
@@ -327,6 +328,31 @@ export class AlarmDotComClient extends EventEmitter {
       }
     }
     return resources
+  }
+
+  async arm(partition: Partition, mode: ArmMode, options: ArmOptions = {}): Promise<void> {
+    const { body, dropped } = buildArmBody(partition, mode, options)
+    if (dropped.length > 0) {
+      this.logger.debug(`Partition "${partition.name}" does not support ${dropped.join(', ')} for ${mode}; arming without them`)
+    }
+    const action = mode === 'away' ? 'armAway' : 'armStay'
+    const path = `${DEVICES_PATH}/partitions/${partition.id}/${action}`
+    try {
+      await this.withSession(() => this.http.request(path, { method: 'POST', json: body }))
+    } catch (error) {
+      if (error instanceof ValidationError && body.forceBypass) {
+        this.logger.debug(`Alarm.com rejected forceBypass for "${partition.name}" (nothing to bypass); retrying without it`)
+        await this.withSession(() => this.http.request(path, { method: 'POST', json: { ...body, forceBypass: false } }))
+        return
+      }
+      throw error
+    }
+    this.logger.info(`Sent ${action}${mode === 'night' ? ' (night)' : ''} to "${partition.name}"`)
+  }
+
+  async disarm(partitionId: string): Promise<void> {
+    await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, { method: 'POST', json: DISARM_BODY }))
+    this.logger.info(`Sent disarm to partition ${partitionId}`)
   }
 }
 
