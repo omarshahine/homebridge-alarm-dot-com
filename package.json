@@ -1,0 +1,67 @@
+{
+  "displayName": "Alarm.com",
+  "name": "homebridge-alarm-dot-com",
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Homebridge plugin for Alarm.com security systems, exposing partitions, sensors, locks, and garage doors to HomeKit.",
+  "license": "MIT",
+  "author": {
+    "name": "Omar Shahine",
+    "url": "https://github.com/omarshahine"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omarshahine/homebridge-alarm-dot-com.git"
+  },
+  "bugs": {
+    "url": "https://github.com/omarshahine/homebridge-alarm-dot-com/issues"
+  },
+  "homepage": "https://github.com/omarshahine/homebridge-alarm-dot-com#readme",
+  "keywords": [
+    "homebridge-plugin",
+    "homebridge",
+    "alarm.com",
+    "alarmdotcom",
+    "security-system",
+    "alarm",
+    "homekit",
+    "smart-home",
+    "home-automation"
+  ],
+  "engines": {
+    "node": "^22 || ^24",
+    "homebridge": "^1.8.0 || ^2.0.0"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "config.schema.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "lint": "eslint src --max-warnings=0",
+    "lint:fix": "eslint src --fix",
+    "build": "rimraf ./dist && tsc",
+    "watch": "npm run build && npm link && nodemon",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run lint && npm run build",
+    "test": "vitest run",
+    "test:watch": "vitest watch"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@antfu/eslint-config": "^8.2.0",
+    "@types/node": "^24.0.0",
+    "eslint": "^10.2.0",
+    "homebridge": "^2.0.0-beta.101",
+    "nodemon": "^3.1.14",
+    "rimraf": "^6.0.1",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.4"
+  }
+}
