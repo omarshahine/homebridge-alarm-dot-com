@@ -1,0 +1,171 @@
+<div class="card mb-3">
+  <div class="card-body">
+    <h5 class="card-title mb-3">Alarm.com sign-in</h5>
+    <div id="status" class="mb-3 text-muted">Checking…</div>
+
+    <form id="cred-form" class="mb-2">
+      <div class="form-group">
+        <label for="username">Alarm.com username</label>
+        <input id="username" class="form-control" type="text" autocomplete="username" required>
+      </div>
+      <div class="form-group">
+        <label for="password">Alarm.com password</label>
+        <input id="password" class="form-control" type="password" autocomplete="current-password" required>
+      </div>
+      <button id="signin" class="btn btn-primary" type="submit">Sign in</button>
+      <button id="forget" class="btn btn-outline-danger ml-2" type="button" hidden>Forget device</button>
+    </form>
+
+    <div id="otp-method" hidden>
+      <p>Alarm.com needs a one-time code for this device. How do you want to receive it?</p>
+      <div id="methods" class="mb-2"></div>
+    </div>
+
+    <form id="otp-form" hidden>
+      <div class="form-group">
+        <label for="code">Verification code</label>
+        <input id="code" class="form-control" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" required>
+      </div>
+      <button class="btn btn-primary" type="submit">Verify</button>
+      <button id="otp-cancel" class="btn btn-link" type="button">Cancel</button>
+    </form>
+
+    <div id="result" class="mt-3" hidden></div>
+  </div>
+</div>
+
+<script>
+(async () => {
+  const $ = id => document.getElementById(id)
+  const state = { sessionId: null, method: null }
+
+  const configs = await homebridge.getPluginConfig()
+  const config = configs[0] || { platform: 'AlarmDotCom' }
+  $('username').value = config.username || ''
+  $('password').value = config.password || ''
+
+  function show(id, on) { $(id).hidden = !on }
+  function fail(error) {
+    homebridge.hideSpinner()
+    homebridge.toast.error(error && error.message ? error.message : String(error), 'Alarm.com')
+  }
+
+  async function refreshStatus() {
+    const username = $('username').value.trim()
+    const status = await homebridge.request('/status', { username })
+    if (status.signedIn) {
+      const when = status.enrolledAt ? new Date(status.enrolledAt).toLocaleDateString() : ''
+      $('status').innerHTML = `<span class="text-success">Signed in</span> as <strong>${username}</strong> · trusted device "${status.deviceName}"${when ? ' · enrolled ' + when : ''}`
+      $('signin').textContent = 'Test connection'
+      show('forget', true)
+    } else {
+      $('status').textContent = 'Not signed in. Enter your credentials and click Sign in. You will be asked for a one-time code exactly once.'
+      $('signin').textContent = 'Sign in'
+      show('forget', false)
+    }
+  }
+
+  async function saveCredentials() {
+    config.username = $('username').value.trim()
+    config.password = $('password').value
+    await homebridge.updatePluginConfig([config])
+    await homebridge.savePluginConfig()
+  }
+
+  function finish(summary) {
+    homebridge.hideSpinner()
+    show('otp-method', false)
+    show('otp-form', false)
+    show('cred-form', true)
+    $('result').innerHTML = `Connected to <strong>${summary.systemName}</strong>: ${summary.partitions} partition(s), ${summary.sensors} sensor(s). Restart Homebridge to load them.`
+    show('result', true)
+    homebridge.toast.success('Signed in to Alarm.com', 'Alarm.com')
+    refreshStatus().catch(fail)
+  }
+
+  function renderMethods(methods) {
+    const host = $('methods')
+    host.innerHTML = ''
+    for (const m of methods) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'btn btn-outline-primary mr-2 mb-2'
+      btn.textContent = m.label
+      btn.onclick = () => chooseMethod(m).catch(fail)
+      host.appendChild(btn)
+    }
+    show('cred-form', false)
+    show('otp-method', true)
+  }
+
+  async function chooseMethod(m) {
+    state.method = m.method
+    if (m.needsCode) {
+      homebridge.showSpinner()
+      await homebridge.request('/request-code', { sessionId: state.sessionId, method: m.method })
+      homebridge.hideSpinner()
+      homebridge.toast.info('Code sent', 'Alarm.com')
+    }
+    show('otp-method', false)
+    show('otp-form', true)
+    $('code').value = ''
+    $('code').focus()
+  }
+
+  $('cred-form').addEventListener('submit', async (event) => {
+    event.preventDefault()
+    try {
+      homebridge.showSpinner()
+      show('result', false)
+      const res = await homebridge.request('/login', { username: $('username').value.trim(), password: $('password').value })
+      await saveCredentials()
+      if (res.status === 'ok') {
+        finish(res.summary)
+        return
+      }
+      state.sessionId = res.sessionId
+      homebridge.hideSpinner()
+      if (res.methods.length === 1) {
+        await chooseMethod(res.methods[0])
+      } else {
+        renderMethods(res.methods)
+      }
+    } catch (error) {
+      fail(error)
+    }
+  })
+
+  $('otp-form').addEventListener('submit', async (event) => {
+    event.preventDefault()
+    try {
+      homebridge.showSpinner()
+      const res = await homebridge.request('/verify', { sessionId: state.sessionId, method: state.method, code: $('code').value })
+      finish(res.summary)
+    } catch (error) {
+      fail(error)
+      $('code').select()
+    }
+  })
+
+  $('otp-cancel').addEventListener('click', () => {
+    show('otp-method', false)
+    show('otp-form', false)
+    show('cred-form', true)
+  })
+
+  $('forget').addEventListener('click', async () => {
+    try {
+      homebridge.showSpinner()
+      await homebridge.request('/forget', { username: $('username').value.trim() })
+      homebridge.hideSpinner()
+      homebridge.toast.success('Trusted device forgotten. Sign in again to re-enrol.', 'Alarm.com')
+      await refreshStatus()
+    } catch (error) {
+      fail(error)
+    }
+  })
+
+  homebridge.showSchemaForm()
+  await refreshStatus().catch(fail)
+})()
+</script>

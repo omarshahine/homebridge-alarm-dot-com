@@ -45,8 +45,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "lint": "eslint src test --max-warnings=0",
-    "lint:fix": "eslint src test --fix",
+    "lint": "eslint src test homebridge-ui --max-warnings=0",
+    "lint:fix": "eslint src test homebridge-ui --fix",
     "build": "rimraf ./dist && tsc",
     "watch": "npm run build && npm link && nodemon",
     "prepare": "npm run build",
