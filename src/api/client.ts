@@ -3,11 +3,11 @@ import type { Identity, Logger, LoginResult, TwoFactorStatus } from './types.js'
 
 import { EventEmitter } from 'node:events'
 
-import { AccountLockedError, InvalidCredentialsError, MfaSetupRequiredError, OtpRequiredError } from './errors.js'
+import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, OtpRequiredError, UnexpectedResponseError, ValidationError } from './errors.js'
 import { HttpSession, TWO_FACTOR_COOKIE } from './http.js'
 import { parseLoginForm } from './login-page.js'
 import { parseIdentity, parseTwoFactorStatus } from './parsers.js'
-import { silentLogger } from './types.js'
+import { OtpMethod, silentLogger } from './types.js'
 
 export interface ClientOptions {
   username: string
@@ -115,5 +115,65 @@ export class AlarmDotComClient extends EventEmitter {
     this.loggedIn = true
     this.logger.info(`Signed in to Alarm.com as ${this.options.username}`)
     return { identity: this.identity, twoFactor: this.twoFactor }
+  }
+
+  private requireIdentity(): Identity {
+    if (!this.identity) {
+      throw new AlarmDotComError('Not signed in: call login() first')
+    }
+    return this.identity
+  }
+
+  /** Ask Alarm.com to send a code. No-op for authenticator apps. */
+  async requestOtp(method: OtpMethod): Promise<void> {
+    const identity = this.requireIdentity()
+    const suffix = method === OtpMethod.Sms
+      ? 'sendTwoFactorAuthenticationCodeViaSms'
+      : method === OtpMethod.Email ? 'sendTwoFactorAuthenticationCodeViaEmail' : undefined
+    if (!suffix) {
+      return
+    }
+    await this.http.request(`${twoFactorPath(identity.identityId)}/${suffix}`, { method: 'POST', accept: 'json', json: {} })
+  }
+
+  async verifyOtp(code: string, method: OtpMethod): Promise<void> {
+    const identity = this.requireIdentity()
+    try {
+      await this.http.request(`${twoFactorPath(identity.identityId)}/verifyTwoFactorCode`, {
+        method: 'POST',
+        accept: 'json',
+        json: { code, typeOf2FA: method },
+      })
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        throw new InvalidOtpError('Alarm.com did not accept that verification code', { status: error.status, url: error.url, detail: error.detail })
+      }
+      throw error
+    }
+  }
+
+  /** Register this client as a trusted device. Returns the persistent token. */
+  async trustDevice(deviceName: string): Promise<string> {
+    const identity = this.requireIdentity()
+    await this.http.request(`${twoFactorPath(identity.identityId)}/trustTwoFactorDevice`, {
+      method: 'POST',
+      accept: 'json',
+      json: { deviceName },
+    })
+    const token = this.http.getCookie(TWO_FACTOR_COOKIE)
+    if (!token) {
+      throw new UnexpectedResponseError('Alarm.com accepted the device but did not return a trusted-device token')
+    }
+    await this.completeLoginAfterOtp()
+    return token
+  }
+
+  /** Re-check two-factor status after enrollment and mark the session usable. */
+  async completeLoginAfterOtp(): Promise<LoginResult> {
+    const identity = this.requireIdentity()
+    const doc = await this.http.request(twoFactorPath(identity.identityId))
+    this.twoFactor = parseTwoFactorStatus(doc.body)
+    this.loggedIn = true
+    return { identity, twoFactor: this.twoFactor }
   }
 }
