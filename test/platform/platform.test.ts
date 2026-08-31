@@ -42,9 +42,14 @@ async function boot(config: Record<string, unknown> = {}, routes = routesWithSoc
 
 describe('alarmDotComPlatform', () => {
   it('registers partition and supported sensors, skipping the key fob', async () => {
-    const { registered, log } = await boot()
+    const { platform, registered, log } = await boot()
     expect(registered.map(a => a.displayName).sort()).toEqual(['Front Door', 'Hall Smoke', 'Home', 'Laundry Leak', 'Living Room Motion'])
     expect(log.info).toHaveBeenCalledWith(expect.stringContaining('Key Fob'))
+
+    await platform.reconcile()
+    const keyFobLogs = (log.info as any).mock.calls.filter((call: unknown[]) => typeof call[0] === 'string' && call[0].includes('Key Fob'))
+    expect(keyFobLogs).toHaveLength(1)
+    platform.shutdown()
   })
 
   it('honours ignoredDevices and restores cached accessories without duplicates', async () => {

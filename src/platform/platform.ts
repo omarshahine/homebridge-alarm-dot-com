@@ -42,6 +42,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private pollTimer?: NodeJS.Timeout
   private pendingReconcile?: NodeJS.Timeout
   private readonly pendingRefresh = new Map<string, NodeJS.Timeout>()
+  private readonly loggedSkips = new Set<string>()
   private stopped = false
 
   constructor(
@@ -218,8 +219,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     const plan = planAccessories(snapshot, existing, this.config.ignoredDevices)
 
     for (const skipped of plan.skipped) {
-      if (!this.handlers.has(skipped.id)) {
+      if (!this.loggedSkips.has(skipped.id)) {
         this.log.info(`Skipping "${skipped.name}" (${skipped.id}): ${skipped.reason}`)
+        this.loggedSkips.add(skipped.id)
       }
     }
     const toRemove = [...plan.remove, ...plan.recreate.map(d => d.id)]
