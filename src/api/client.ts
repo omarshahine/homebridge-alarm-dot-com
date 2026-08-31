@@ -1,12 +1,12 @@
 import type { FetchLike } from './http.js'
-import type { Identity, Logger, LoginResult, TwoFactorStatus } from './types.js'
+import type { DeviceSnapshot, Identity, JsonApiResource, Logger, LoginResult, Partition, Sensor, SensorKind, SystemInfo, TwoFactorStatus } from './types.js'
 
 import { EventEmitter } from 'node:events'
 
-import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, OtpRequiredError, SessionExpiredError, UnexpectedResponseError, ValidationError } from './errors.js'
+import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, NotAuthorizedError, OtpRequiredError, SessionExpiredError, UnexpectedResponseError, ValidationError } from './errors.js'
 import { HttpSession, TWO_FACTOR_COOKIE } from './http.js'
 import { parseLoginForm } from './login-page.js'
-import { parseIdentity, parseTwoFactorStatus } from './parsers.js'
+import { parseIdentity, parsePartition, parseSensor, parseSystem, parseTwoFactorStatus, resourcesOf } from './parsers.js'
 import { OtpMethod, silentLogger } from './types.js'
 
 export interface ClientOptions {
@@ -23,6 +23,9 @@ export interface ClientOptions {
 export const LOGIN_PAGE_PATH = '/login'
 export const LOGIN_POST_PATH = '/web/Default.aspx'
 export const IDENTITIES_PATH = '/web/api/identities'
+export const SYSTEMS_PATH = '/web/api/systems/systems'
+export const DEVICES_PATH = '/web/api/devices'
+export const BATCH_SIZE = 50
 export const KEEP_ALIVE_INTERVAL_MS = 60_000
 
 export function twoFactorPath(identityId: string): string {
@@ -270,6 +273,60 @@ export class AlarmDotComClient extends EventEmitter {
       this.logger.warn(`Alarm.com session refresh failed: ${describeError(error)}`)
       this.emit('upkeepError', error)
     }
+  }
+
+  async getSystem(): Promise<SystemInfo> {
+    const res = await this.withSession(() => this.http.request(`${SYSTEMS_PATH}/${this.requireIdentity().systemId}`))
+    return parseSystem(res.body)
+  }
+
+  async getSnapshot(): Promise<DeviceSnapshot> {
+    const system = await this.getSystem()
+    const [partitionResources, sensorResources, waterResources] = await Promise.all([
+      this.fetchCollection('partitions', system.partitionIds),
+      this.fetchCollection('sensors', system.sensorIds),
+      this.fetchCollection('waterSensors', system.waterSensorIds),
+    ])
+    return {
+      system,
+      partitions: partitionResources.map(parsePartition),
+      sensors: [
+        ...sensorResources.map(r => parseSensor(r, 'sensor')),
+        ...waterResources.map(r => parseSensor(r, 'water')),
+      ],
+    }
+  }
+
+  async getPartition(id: string): Promise<Partition> {
+    const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${id}`))
+    const [resource] = resourcesOf(res.body)
+    return parsePartition(resource)
+  }
+
+  async getSensor(id: string, kind: SensorKind): Promise<Sensor> {
+    const collection = kind === 'water' ? 'waterSensors' : 'sensors'
+    const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/${collection}/${id}`))
+    const [resource] = resourcesOf(res.body)
+    return parseSensor(resource, kind)
+  }
+
+  private async fetchCollection(collection: string, ids: string[]): Promise<JsonApiResource[]> {
+    const resources: JsonApiResource[] = []
+    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+      const chunk = ids.slice(i, i + BATCH_SIZE)
+      const query = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join('&')
+      try {
+        const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/${collection}?${query}`))
+        resources.push(...resourcesOf(res.body))
+      } catch (error) {
+        if (error instanceof NotAuthorizedError) {
+          this.logger.warn(`Alarm.com denied access to ${collection} for this login; skipping that device type`)
+          return []
+        }
+        throw error
+      }
+    }
+    return resources
   }
 }
 
