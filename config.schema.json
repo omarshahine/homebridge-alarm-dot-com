@@ -1,0 +1,73 @@
+{
+  "pluginAlias": "AlarmDotCom",
+  "pluginType": "platform",
+  "singular": true,
+  "customUi": true,
+  "customUiPath": "./homebridge-ui",
+  "headerDisplay": "Sign in with the button above to enrol this Homebridge as a trusted device. The one-time code is only needed once.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": { "title": "Name", "type": "string", "default": "Alarm.com", "required": true },
+      "username": { "title": "Alarm.com username", "type": "string", "required": true },
+      "password": { "title": "Alarm.com password", "type": "string", "required": true, "options": { "hidden": false }, "x-schema-form": { "type": "password" } },
+      "twoFactorToken": {
+        "title": "Trusted-device token (optional)",
+        "type": "string",
+        "description": "Only needed if you cannot use the Sign in button or the CLI. Imported into auth.json on first start.",
+        "x-schema-form": { "type": "password" }
+      },
+      "armingModes": {
+        "title": "Arming options",
+        "type": "object",
+        "properties": {
+          "stay": { "$ref": "#/definitions/armingMode", "title": "Stay" },
+          "away": { "$ref": "#/definitions/armingMode", "title": "Away" },
+          "night": { "$ref": "#/definitions/armingMode", "title": "Night" }
+        }
+      },
+      "ignoredDevices": {
+        "title": "Ignored devices",
+        "type": "array",
+        "description": "Alarm.com device ids to hide from HomeKit, for example 12345678-3. Ids are logged at startup.",
+        "items": { "type": "string", "title": "Device id" }
+      },
+      "pollIntervalSeconds": { "title": "Poll interval (seconds)", "type": "integer", "default": 60, "minimum": 30, "description": "Only used while live updates are unavailable." },
+      "reconcileIntervalMinutes": { "title": "Full refresh interval (minutes)", "type": "integer", "default": 30, "minimum": 5 },
+      "logLevel": { "title": "Log level", "type": "string", "default": "info", "oneOf": [{ "title": "Info", "enum": ["info"] }, { "title": "Debug", "enum": ["debug"] }] }
+    }
+  },
+  "definitions": {
+    "armingMode": {
+      "type": "object",
+      "properties": {
+        "silentArming": { "title": "Silent arming", "type": "boolean", "default": true },
+        "noEntryDelay": { "title": "No entry delay", "type": "boolean", "default": false },
+        "forceBypass": { "title": "Force bypass open sensors", "type": "boolean", "default": false }
+      }
+    }
+  },
+  "layout": [
+    "name",
+    "username",
+    "password",
+    {
+      "type": "fieldset",
+      "title": "Arming options",
+      "expandable": true,
+      "expanded": false,
+      "items": [
+        { "type": "section", "title": "Stay", "items": ["armingModes.stay.silentArming", "armingModes.stay.noEntryDelay", "armingModes.stay.forceBypass"] },
+        { "type": "section", "title": "Away", "items": ["armingModes.away.silentArming", "armingModes.away.noEntryDelay", "armingModes.away.forceBypass"] },
+        { "type": "section", "title": "Night", "items": ["armingModes.night.silentArming", "armingModes.night.noEntryDelay", "armingModes.night.forceBypass"] }
+      ]
+    },
+    {
+      "type": "fieldset",
+      "title": "Advanced",
+      "expandable": true,
+      "expanded": false,
+      "items": ["ignoredDevices", "pollIntervalSeconds", "reconcileIntervalMinutes", "logLevel", "twoFactorToken"]
+    }
+  ]
+}
