@@ -37,6 +37,17 @@ describe('httpSession', () => {
     expect(calls[1].headers.get('ajaxrequestuniquekey')).toBe('KEY123')
   })
 
+  it('retrieves cookies set without explicit Path (default-path algorithm)', async () => {
+    const { http, calls } = session([
+      { path: '/web/Default.aspx', reply: { text: '', setCookie: ['afg=DEEPKEY'] } },
+      { path: '/web/api/check', reply: { json: { data: null } } },
+    ])
+    await http.request('/web/Default.aspx', { accept: 'html', redirect: 'manual' })
+    expect(http.ajaxKey).toBe('DEEPKEY')
+    await http.request('/web/api/check')
+    expect(calls[1].headers.get('ajaxrequestuniquekey')).toBe('DEEPKEY')
+  })
+
   it('notifies listeners when a watched cookie changes value', async () => {
     const seen: string[] = []
     const { http } = session([

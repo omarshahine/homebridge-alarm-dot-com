@@ -68,7 +68,7 @@ export class HttpSession {
   }
 
   getCookie(name: string): string | undefined {
-    return this.jar.getCookiesSync(this.baseUrl).find(c => c.key === name)?.value
+    return this.jar.getCookiesSync(`${this.baseUrl}/web/system/home`).find(c => c.key === name)?.value
   }
 
   setCookie(name: string, value: string): void {
