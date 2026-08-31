@@ -33,31 +33,40 @@
     "homebridge": "^1.8.0 || ^2.0.0"
   },
   "main": "dist/index.js",
+  "bin": {
+    "homebridge-alarm-dot-com": "dist/cli.js"
+  },
   "files": [
     "dist",
+    "homebridge-ui",
     "config.schema.json",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "lint": "eslint src --max-warnings=0",
-    "lint:fix": "eslint src --fix",
+    "lint": "eslint src test --max-warnings=0",
+    "lint:fix": "eslint src test --fix",
     "build": "rimraf ./dist && tsc",
     "watch": "npm run build && npm link && nodemon",
     "prepare": "npm run build",
-    "prepublishOnly": "npm run lint && npm run build",
+    "prepublishOnly": "npm run lint && npm run build && npm test",
     "test": "vitest run",
     "test:watch": "vitest watch"
   },
   "publishConfig": {
     "access": "public"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@homebridge/plugin-ui-utils": "^2.2.6",
+    "tough-cookie": "^6.0.2"
+  },
   "devDependencies": {
     "@antfu/eslint-config": "^8.2.0",
+    "@homebridge/hap-nodejs": "^2.2.3",
     "@types/node": "^24.0.0",
     "eslint": "^10.2.0",
+    "eslint-plugin-format": "^2.0.1",
     "homebridge": "^2.0.0-beta.101",
     "nodemon": "^3.1.14",
     "rimraf": "^6.0.1",
