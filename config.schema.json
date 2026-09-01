@@ -40,15 +40,66 @@
         "type": "object",
         "properties": {
           "stay": {
-            "$ref": "#/definitions/armingMode",
+            "type": "object",
+            "properties": {
+              "silentArming": {
+                "title": "Silent arming",
+                "type": "boolean",
+                "default": true
+              },
+              "noEntryDelay": {
+                "title": "No entry delay",
+                "type": "boolean",
+                "default": false
+              },
+              "forceBypass": {
+                "title": "Force bypass open sensors",
+                "type": "boolean",
+                "default": false
+              }
+            },
             "title": "Stay"
           },
           "away": {
-            "$ref": "#/definitions/armingMode",
+            "type": "object",
+            "properties": {
+              "silentArming": {
+                "title": "Silent arming",
+                "type": "boolean",
+                "default": true
+              },
+              "noEntryDelay": {
+                "title": "No entry delay",
+                "type": "boolean",
+                "default": false
+              },
+              "forceBypass": {
+                "title": "Force bypass open sensors",
+                "type": "boolean",
+                "default": false
+              }
+            },
             "title": "Away"
           },
           "night": {
-            "$ref": "#/definitions/armingMode",
+            "type": "object",
+            "properties": {
+              "silentArming": {
+                "title": "Silent arming",
+                "type": "boolean",
+                "default": true
+              },
+              "noEntryDelay": {
+                "title": "No entry delay",
+                "type": "boolean",
+                "default": false
+              },
+              "forceBypass": {
+                "title": "Force bypass open sensors",
+                "type": "boolean",
+                "default": false
+              }
+            },
             "title": "Night"
           }
         }
@@ -100,28 +151,6 @@
       "username",
       "password"
     ]
-  },
-  "definitions": {
-    "armingMode": {
-      "type": "object",
-      "properties": {
-        "silentArming": {
-          "title": "Silent arming",
-          "type": "boolean",
-          "default": true
-        },
-        "noEntryDelay": {
-          "title": "No entry delay",
-          "type": "boolean",
-          "default": false
-        },
-        "forceBypass": {
-          "title": "Force bypass open sensors",
-          "type": "boolean",
-          "default": false
-        }
-      }
-    }
   },
   "layout": [
     "name",

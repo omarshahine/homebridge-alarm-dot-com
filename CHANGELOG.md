@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-09-01
+
+### Fixed
+
+- Added the `supports-hap` keyword and inlined the arming-mode schema definition (Homebridge verification requirements).
+
 ## [0.1.1] - 2026-09-01
 
 ### Fixed
