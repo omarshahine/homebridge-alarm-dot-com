@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-09-01
+
+### Fixed
+
+- config.schema.json now declares required fields at the object level per JSON Schema (Homebridge verification requirement).
+
 ## [0.1.0] - 2026-08-31
 
 ### Added

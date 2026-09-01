@@ -2,7 +2,7 @@
   "displayName": "Alarm.com",
   "name": "@omarshahine/homebridge-alarm-dot-com",
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Homebridge plugin for Alarm.com security systems with first-class two-factor authentication, exposing partitions and sensors to HomeKit.",
   "license": "MIT",
   "author": {
