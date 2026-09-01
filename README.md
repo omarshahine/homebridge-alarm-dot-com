@@ -14,10 +14,10 @@ Homebridge plugin for [Alarm.com](https://www.alarm.com) security systems with r
 
 ## Install
 
-Search for `homebridge-alarm-dot-com` in the Homebridge UI, or:
+Search for `alarm-dot-com` in the Homebridge UI, or:
 
 ```bash
-npm install -g homebridge-alarm-dot-com
+npm install -g @omarshahine/homebridge-alarm-dot-com
 ```
 
 ## Sign in
@@ -32,10 +32,10 @@ The trusted-device token is stored in `<homebridge storage>/homebridge-alarm-dot
 ### Headless install (HOOBS, Docker, no UI)
 
 ```bash
-npx homebridge-alarm-dot-com login --username you@example.com
+npx @omarshahine/homebridge-alarm-dot-com login --username you@example.com
 ```
 
-Add `--storage-path /path/to/homebridge/storage` if your storage directory is not `~/.homebridge`. `npx homebridge-alarm-dot-com logout` removes the token.
+Add `--storage-path /path/to/homebridge/storage` if your storage directory is not `~/.homebridge`. `npx @omarshahine/homebridge-alarm-dot-com logout` removes the token.
 
 If you cannot run either, put an existing `twoFactorAuthenticationId` cookie value in the **Trusted-device token** field under Advanced; it is imported into `auth.json` on the next start.
 
