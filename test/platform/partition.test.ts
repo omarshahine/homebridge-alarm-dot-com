@@ -106,6 +106,19 @@ describe('partitionAccessory', () => {
     expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
   })
 
+  it('restores the last known target if panel state becomes unknown before failure', async () => {
+    const { client, handler, service } = build()
+    const command = Promise.withResolvers<void>()
+    client.arm.mockReturnValueOnce(command.promise)
+    await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    handler.update(partition({ state: PartitionState.Unknown }))
+    command.reject(new Error('timeout'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+  })
+
   it.each([HAP_SECURITY.AWAY_ARM, HAP_SECURITY.DISARMED])('acknowledges HAP target %s before the cloud command finishes', async (target) => {
     const { client, service } = build({ state: PartitionState.ArmedStay })
     const command = Promise.withResolvers<void>()

@@ -23,6 +23,7 @@ export class PartitionAccessory {
   private current: Partition
   private pendingTarget?: { value: number, since: number }
   private lastKnownCurrent?: number
+  private lastKnownTarget?: number
   private commandQueue = Promise.resolve()
   private commandSequence = 0
 
@@ -66,13 +67,14 @@ export class PartitionAccessory {
       this.service.updateCharacteristic(Characteristic.SecuritySystemCurrentState, current)
     }
     const confirmed = partitionTargetState(partition.state)
+    this.lastKnownTarget = confirmed ?? this.lastKnownTarget
     if (this.pendingTarget) {
       const expired = Date.now() - this.pendingTarget.since > PENDING_TARGET_TTL_MS
       if (confirmed === this.pendingTarget.value || expired) {
         this.pendingTarget = undefined
       }
     }
-    const target = this.pendingTarget?.value ?? confirmed
+    const target = this.pendingTarget?.value ?? this.lastKnownTarget
     if (target !== undefined) {
       this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, target)
     }
