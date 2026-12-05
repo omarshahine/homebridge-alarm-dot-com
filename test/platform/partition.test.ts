@@ -260,6 +260,23 @@ describe('partitionAccessory', () => {
     }
   })
 
+  it('does not fault a later successful disarm for a superseded Away timeout', async () => {
+    const { client, handler, service } = build()
+    const away = Promise.withResolvers<void>()
+    client.arm.mockReturnValueOnce(away.promise)
+    client.getPartition.mockRejectedValueOnce(new Error('refresh offline'))
+    await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    await handler.setTargetState(HAP_SECURITY.DISARMED)
+    away.reject(new DOMException('timeout', 'TimeoutError'))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getPartition).toHaveBeenCalledTimes(1)
+    expect(client.disarm).toHaveBeenCalledTimes(1)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(0)
+  })
+
   it('rejects invalid targets before accepting a command', async () => {
     const { client, handler } = build()
     await expect(handler.setTargetState(99)).rejects.toBeInstanceOf(hap.HapStatusError)

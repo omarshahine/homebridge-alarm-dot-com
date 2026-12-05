@@ -63,17 +63,25 @@ describe('partition commands', () => {
   })
   it.each(['arm', 'disarm', 'night'])('sends %s once on timeout without reconciliation reads', async (command) => {
     let posts = 0
-    const { client, partition, calls } = await loggedIn([{
+    let reads = 0
+    const { client, partition } = await loggedIn([{
       method: 'POST',
       path: `${P}/${command === 'disarm' ? 'disarm' : command === 'night' ? 'armStay' : 'armAway'}`,
       reply: () => {
         posts++
         throw new DOMException('timeout', 'TimeoutError')
       },
+    }, {
+      method: 'GET',
+      path: P,
+      reply: () => {
+        reads++
+        throw new Error('unexpected reconciliation read')
+      },
     }])
     await expect(command === 'disarm' ? client.disarm(partition.id) : client.arm(partition, command === 'night' ? 'night' : 'away')).rejects.toMatchObject({ name: 'TimeoutError' })
     expect(posts).toBe(1)
-    expect(calls.filter(c => c.method === 'GET' && c.url.pathname === P)).toHaveLength(0)
+    expect(reads).toBe(0)
   })
 
   it('does not read a baseline before sending the first command', async () => {

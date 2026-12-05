@@ -149,8 +149,8 @@ export class PartitionAccessory {
             log.warn(`Unconfirmed ${action} "${this.current.name}": ${describeError(error)}; refreshing panel state without resending`)
             if (sequence === this.commandSequence) {
               this.pendingTarget = undefined
+              this.setFault(true)
             }
-            this.setFault(true)
             void client.getPartition(this.current.id)
               .then(partition => this.update(partition))
               .catch(error => log.warn(`Could not refresh "${this.current.name}" after command timeout: ${describeError(error)}`))
