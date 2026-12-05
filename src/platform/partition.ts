@@ -21,9 +21,10 @@ export class PartitionAccessory {
   readonly id: string
   private readonly service: Service
   private current: Partition
-  private pendingTarget?: { value: number, since: number }
+  private pendingTarget?: { value: number, since?: number }
   private lastKnownCurrent?: number
   private lastKnownTarget?: number
+  private fallbackTarget?: number
   private commandQueue = Promise.resolve()
   private commandSequence = 0
 
@@ -69,12 +70,12 @@ export class PartitionAccessory {
     const confirmed = partitionTargetState(partition.state)
     this.lastKnownTarget = confirmed ?? this.lastKnownTarget
     if (this.pendingTarget) {
-      const expired = Date.now() - this.pendingTarget.since > PENDING_TARGET_TTL_MS
+      const expired = this.pendingTarget.since !== undefined && Date.now() - this.pendingTarget.since > PENDING_TARGET_TTL_MS
       if (confirmed === this.pendingTarget.value || expired) {
         this.pendingTarget = undefined
       }
     }
-    const target = this.pendingTarget?.value ?? this.lastKnownTarget
+    const target = this.pendingTarget?.value ?? this.lastKnownTarget ?? this.fallbackTarget
     if (target !== undefined) {
       this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, target)
     }
@@ -107,7 +108,7 @@ export class PartitionAccessory {
       throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
     const sequence = ++this.commandSequence
-    this.pendingTarget = { value, since: Date.now() }
+    this.pendingTarget = { value }
     this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, value)
 
     // Yield to HAP so it can acknowledge and cache the write before even an
@@ -117,6 +118,9 @@ export class PartitionAccessory {
       .then(() => new Promise<void>(resolve => setImmediate(resolve)))
       .then(async () => {
         try {
+          if (sequence === this.commandSequence && this.pendingTarget?.value === value) {
+            this.pendingTarget.since = Date.now()
+          }
           if (mode === 'disarm') {
             await client.disarm(this.current.id)
           } else {
@@ -125,11 +129,13 @@ export class PartitionAccessory {
           if (sequence !== this.commandSequence || this.pendingTarget?.value !== value) {
             return
           }
-          this.pendingTarget.since = Date.now()
           if (value === HAP_SECURITY.DISARMED && this.lastKnownCurrent === HAP_SECURITY.ALARM_TRIGGERED) {
-            this.update({ ...this.current, hasActiveAlarm: false })
-          } else {
-            this.update(this.current)
+            this.current = { ...this.current, hasActiveAlarm: false }
+            const current = partitionCurrentState(this.current)
+            if (current !== undefined) {
+              this.lastKnownCurrent = current
+              this.service.updateCharacteristic(hap.Characteristic.SecuritySystemCurrentState, current)
+            }
           }
         } catch (error) {
           const action = mode === 'disarm' ? 'disarm' : `arm (${mode})`
@@ -148,8 +154,9 @@ export class PartitionAccessory {
           if (sequence === this.commandSequence) {
             if (this.pendingTarget?.value === value) {
               this.pendingTarget = undefined
-              this.lastKnownTarget = previousTarget
-              this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, previousTarget)
+              const rollbackTarget = this.lastKnownTarget ?? previousTarget
+              this.fallbackTarget = previousTarget
+              this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, rollbackTarget)
             }
             this.setFault(true)
           }
