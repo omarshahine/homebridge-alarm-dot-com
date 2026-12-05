@@ -61,4 +61,53 @@ describe('partition commands', () => {
     await client.disarm('103238342-1')
     expect(JSON.parse(calls.find(c => c.url.pathname === `${P}/disarm`)!.body)).toMatchObject({ statePollOnly: false, forceBypass: false })
   })
+  it.each(['arm', 'disarm', 'night'])('sends %s once on timeout without reconciliation reads', async (command) => {
+    let posts = 0
+    let reads = 0
+    const { client, partition } = await loggedIn([{
+      method: 'POST',
+      path: `${P}/${command === 'disarm' ? 'disarm' : command === 'night' ? 'armStay' : 'armAway'}`,
+      reply: () => {
+        posts++
+        throw new DOMException('timeout', 'TimeoutError')
+      },
+    }, {
+      method: 'GET',
+      path: P,
+      reply: () => {
+        reads++
+        throw new Error('unexpected reconciliation read')
+      },
+    }])
+    await expect(command === 'disarm' ? client.disarm(partition.id) : client.arm(partition, command === 'night' ? 'night' : 'away')).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(posts).toBe(1)
+    expect(reads).toBe(0)
+  })
+
+  it('does not read a baseline before sending the first command', async () => {
+    let reads = 0
+    const { client, partition } = await loggedIn([
+      { method: 'GET', path: P, reply: () => {
+        reads++
+        throw new DOMException('timeout', 'TimeoutError')
+      } },
+      { method: 'POST', path: `${P}/armAway`, reply: { json: { data: null } } },
+    ])
+    await client.arm(partition, 'away')
+    expect(reads).toBe(0)
+  })
+
+  it('does not retry an unrelated network error', async () => {
+    let attempts = 0
+    const { client, partition } = await loggedIn([{
+      method: 'POST',
+      path: `${P}/armAway`,
+      reply: () => {
+        attempts++
+        throw new TypeError('fetch failed')
+      },
+    }])
+    await expect(client.arm(partition, 'away')).rejects.toThrow('fetch failed')
+    expect(attempts).toBe(1)
+  })
 })

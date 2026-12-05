@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthStore } from '../../src/api/auth-store.js'
+import { PartitionState } from '../../src/api/types.js'
 import { AlarmDotComPlatform } from '../../src/platform/platform.js'
 import { createFakeFetch } from '../helpers/fake-fetch.js'
 import { fakeHomebridge } from '../helpers/fake-homebridge.js'
@@ -101,6 +102,38 @@ describe('alarmDotComPlatform', () => {
     FakeSocket.instances[2].serverOpen()
     await vi.advanceTimersByTimeAsync(0)
     expect(systemCalls()).toBe(before + 1)
+    platform.shutdown()
+  })
+
+  it('sends one POST on timeout and resolves HAP states from an immediate partition refresh', async () => {
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const sequence: string[] = []
+    const routes = routesWithSocket()
+    routes.push(
+      { method: 'POST', path: '/web/api/devices/partitions/103238342-1/armAway', reply: () => {
+        sequence.push('POST')
+        throw new DOMException('timeout', 'TimeoutError')
+      } },
+      { method: 'GET', path: '/web/api/devices/partitions/103238342-1', reply: () => {
+        sequence.push('refresh')
+        return refresh.promise
+      } },
+    )
+    const { platform, registered, log } = await boot({}, routes)
+    const service = registered.find(a => a.displayName === 'Home')!.getService(hap.Service.SecuritySystem)!
+    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(hap.Characteristic.SecuritySystemTargetState.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sequence).toEqual(['POST', 'refresh'])
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('Unconfirmed arm (away)'))
+    const doc = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('partitions.json')
+    doc.data[0].attributes.state = PartitionState.ArmedStay
+    doc.data[0].attributes.desiredState = PartitionState.ArmedStay
+    refresh.resolve({ json: doc })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(hap.Characteristic.SecuritySystemTargetState.STAY_ARM)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
+    expect(sequence).toEqual(['POST', 'refresh'])
     platform.shutdown()
   })
 

@@ -10,7 +10,7 @@ import { PLUGIN_VERSION } from '../settings.js'
 import { HAP_SECURITY, partitionCurrentState, partitionTargetState, targetToArmMode, validTargetStates } from './mapping.js'
 
 export interface PartitionDeps extends AccessoryContext {
-  client: Pick<AlarmDotComClient, 'arm' | 'disarm'>
+  client: Pick<AlarmDotComClient, 'arm' | 'disarm' | 'getPartition'>
   armingModes: Record<ArmMode, ArmingModeConfig>
 }
 
@@ -21,8 +21,12 @@ export class PartitionAccessory {
   readonly id: string
   private readonly service: Service
   private current: Partition
-  private pendingTarget?: { value: number, since: number }
+  private pendingTarget?: { value: number, since?: number }
   private lastKnownCurrent?: number
+  private lastKnownTarget?: number
+  private fallbackTarget?: number
+  private commandQueue = Promise.resolve()
+  private commandSequence = 0
 
   constructor(private readonly deps: PartitionDeps, private readonly accessory: AccessoryLike, partition: Partition) {
     this.id = partition.id
@@ -42,9 +46,9 @@ export class PartitionAccessory {
 
     this.service = accessory.getService(Service.SecuritySystem) ?? accessory.addService(Service.SecuritySystem, partition.name)
     this.service.setCharacteristic(Characteristic.Name, partition.name)
-    this.service.getCharacteristic(Characteristic.SecuritySystemTargetState)
-      .setProps({ validValues: validTargetStates(partition) })
-      .onSet(value => this.setTargetState(Number(value)))
+    const target = this.service.getCharacteristic(Characteristic.SecuritySystemTargetState)
+    target.setProps({ validValues: validTargetStates(partition) })
+      .onSet(value => this.setTargetState(Number(value), Number(target.value)))
 
     this.update(partition)
   }
@@ -64,13 +68,17 @@ export class PartitionAccessory {
       this.service.updateCharacteristic(Characteristic.SecuritySystemCurrentState, current)
     }
     const confirmed = partitionTargetState(partition.state)
+    this.lastKnownTarget = confirmed ?? this.lastKnownTarget
+    if (confirmed !== undefined) {
+      this.fallbackTarget = undefined
+    }
     if (this.pendingTarget) {
-      const expired = Date.now() - this.pendingTarget.since > PENDING_TARGET_TTL_MS
-      if (confirmed === this.pendingTarget.value || expired) {
+      const expired = this.pendingTarget.since !== undefined && Date.now() - this.pendingTarget.since > PENDING_TARGET_TTL_MS
+      if ((this.pendingTarget.since !== undefined && confirmed === this.pendingTarget.value) || expired) {
         this.pendingTarget = undefined
       }
     }
-    const target = this.pendingTarget?.value ?? confirmed
+    const target = this.pendingTarget?.value ?? this.lastKnownTarget ?? this.fallbackTarget
     if (target !== undefined) {
       this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, target)
     }
@@ -96,29 +104,68 @@ export class PartitionAccessory {
     this.service.updateCharacteristic(Characteristic.StatusFault, on ? Characteristic.StatusFault.GENERAL_FAULT : Characteristic.StatusFault.NO_FAULT)
   }
 
-  async setTargetState(value: number): Promise<void> {
+  async setTargetState(value: number, previousTarget = Number(this.service.getCharacteristic(this.deps.hap.Characteristic.SecuritySystemTargetState).value)): Promise<void> {
     const { hap, log, client, armingModes } = this.deps
     const mode = targetToArmMode(value)
     if (!mode) {
       throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
-    this.pendingTarget = { value, since: Date.now() }
-    try {
-      if (mode === 'disarm') {
-        await client.disarm(this.current.id)
-      } else {
-        await client.arm(this.current, mode, armingModes[mode])
-      }
-    } catch (error) {
-      this.pendingTarget = undefined
-      log.error(`Failed to ${mode === 'disarm' ? 'disarm' : `arm (${mode})`} "${this.current.name}": ${describeError(error)}`)
-      throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    const sequence = ++this.commandSequence
+    if (!this.pendingTarget && this.lastKnownTarget === undefined) {
+      this.fallbackTarget ??= previousTarget
     }
-    // Update the characteristic to show the optimistic target
-    const { Characteristic } = this.deps.hap
-    this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, value)
-    if (value === HAP_SECURITY.DISARMED && this.lastKnownCurrent === HAP_SECURITY.ALARM_TRIGGERED) {
-      this.update({ ...this.current, hasActiveAlarm: false })
-    }
+    this.pendingTarget = { value }
+    this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, value)
+
+    // Yield to HAP so it can acknowledge and cache the write before even an
+    // immediate command failure restores the pre-write target. Keep commands
+    // ordered so a slow arm request cannot overtake a later disarm request.
+    this.commandQueue = this.commandQueue
+      .then(() => new Promise<void>(resolve => setImmediate(resolve)))
+      .then(async () => {
+        try {
+          if (sequence === this.commandSequence && this.pendingTarget?.value === value) {
+            this.pendingTarget.since = Date.now()
+          }
+          if (mode === 'disarm') {
+            await client.disarm(this.current.id)
+          } else {
+            await client.arm(this.current, mode, armingModes[mode])
+          }
+          if (sequence !== this.commandSequence || this.pendingTarget?.value !== value) {
+            return
+          }
+          if (value === HAP_SECURITY.DISARMED && this.lastKnownCurrent === HAP_SECURITY.ALARM_TRIGGERED) {
+            this.current = { ...this.current, hasActiveAlarm: false }
+            const current = partitionCurrentState(this.current)
+            if (current !== undefined) {
+              this.lastKnownCurrent = current
+              this.service.updateCharacteristic(hap.Characteristic.SecuritySystemCurrentState, current)
+            }
+          }
+        } catch (error) {
+          const action = mode === 'disarm' ? 'disarm' : `arm (${mode})`
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            log.warn(`Unconfirmed ${action} "${this.current.name}": ${describeError(error)}; refreshing panel state without resending`)
+            if (sequence === this.commandSequence) {
+              this.pendingTarget = undefined
+              this.setFault(true)
+            }
+            void client.getPartition(this.current.id)
+              .then(partition => this.update(partition))
+              .catch(error => log.warn(`Could not refresh "${this.current.name}" after command timeout: ${describeError(error)}`))
+            return
+          }
+          log.error(`Failed to ${action} "${this.current.name}": ${describeError(error)}`)
+          if (sequence === this.commandSequence) {
+            if (this.pendingTarget?.value === value) {
+              this.pendingTarget = undefined
+              const rollbackTarget = this.lastKnownTarget ?? this.fallbackTarget ?? previousTarget
+              this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, rollbackTarget)
+            }
+            this.setFault(true)
+          }
+        }
+      })
   }
 }
