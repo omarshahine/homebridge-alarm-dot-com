@@ -91,6 +91,38 @@ describe('eventStream', () => {
     s.stop()
   })
 
+  it('does not periodically close a healthy idle connection', async () => {
+    const { s, getUrl } = stream()
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverOpen()
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000)
+    expect(s.connected).toBe(true)
+    expect(FakeSocket.instances[0].closed).toBe(false)
+    expect(getUrl).toHaveBeenCalledTimes(1)
+    s.stop()
+  })
+
+  it('allows an arm request while the reconnect token request is still pending', async () => {
+    const token = Promise.withResolvers<{ json: unknown }>()
+    const fake = createFakeFetch([
+      ...standardRoutes(),
+      { path: '/web/api/websockets/token', reply: () => token.promise },
+      { method: 'POST', path: '/web/api/devices/partitions/103238342-1/armAway', reply: { json: { data: null } } },
+    ])
+    const client = new AlarmDotComClient({ username: 'u', password: 'p', fetch: fake.fetch })
+    const snapshot = await client.getSnapshot()
+    const { s } = stream(() => client.getWebSocketUrl())
+    s.start()
+    await flush()
+    expect(s.connected).toBe(false)
+    await client.arm(snapshot.partitions[0], 'away')
+    expect(fake.calls.at(-1)?.url.pathname).toMatch(/armAway$/)
+    token.resolve({ json: { value: 'TOKEN', metaData: { endpoint: 'wss://x' } } })
+    await flush()
+    s.stop()
+  })
+
   it('reconnects with backoff, fetches a new token each time, and emits reconnected', async () => {
     const { s, emitted, getUrl } = stream()
     s.start()

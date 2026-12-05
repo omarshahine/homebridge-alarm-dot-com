@@ -66,6 +66,7 @@ describe('partitionAccessory', () => {
   it('arms with the configured options and keeps the optimistic target until the panel confirms', async () => {
     const { client, handler, service } = build()
     await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
     expect(client.arm).toHaveBeenCalledWith(expect.objectContaining({ id: '1-1' }), 'away', DEFAULT_ARMING_MODES.away)
     expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.AWAY_ARM)
     handler.update(partition({ state: PartitionState.Disarmed }))
@@ -79,6 +80,7 @@ describe('partitionAccessory', () => {
   it('reverts a stale optimistic target after the TTL', async () => {
     const { handler, service } = build()
     await handler.setTargetState(HAP_SECURITY.STAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
     vi.advanceTimersByTime(61_000)
     handler.update(partition({ state: PartitionState.Disarmed }))
     expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
@@ -87,17 +89,60 @@ describe('partitionAccessory', () => {
   it('disarms and maps night to the night mode', async () => {
     const { client, handler } = build()
     await handler.setTargetState(HAP_SECURITY.DISARMED)
+    await vi.advanceTimersByTimeAsync(0)
     expect(client.disarm).toHaveBeenCalledWith('1-1')
     await handler.setTargetState(HAP_SECURITY.NIGHT_ARM)
+    await vi.advanceTimersByTimeAsync(0)
     expect(client.arm).toHaveBeenLastCalledWith(expect.anything(), 'night', DEFAULT_ARMING_MODES.night)
   })
 
-  it('throws a HapStatusError and drops the optimistic target when the command fails', async () => {
-    const { client, handler, service } = build()
+  it.each([HAP_SECURITY.AWAY_ARM, HAP_SECURITY.DISARMED])('reverts failed HAP target %s and marks a fault', async (target) => {
+    const { client, service } = build({ state: PartitionState.ArmedStay })
     client.arm.mockRejectedValueOnce(new Error('boom'))
-    await expect(handler.setTargetState(HAP_SECURITY.AWAY_ARM)).rejects.toBeInstanceOf(hap.HapStatusError)
-    handler.update(partition({ state: PartitionState.Disarmed }))
+    client.disarm.mockRejectedValueOnce(new Error('boom'))
+    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(target)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.STAY_ARM)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+  })
+
+  it.each([HAP_SECURITY.AWAY_ARM, HAP_SECURITY.DISARMED])('acknowledges HAP target %s before the cloud command finishes', async (target) => {
+    const { client, service } = build({ state: PartitionState.ArmedStay })
+    const command = Promise.withResolvers<void>()
+    client.arm.mockReturnValueOnce(command.promise)
+    client.disarm.mockReturnValueOnce(command.promise)
+    let acknowledged = false
+    const write = service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(target).then(() => {
+      acknowledged = true
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(acknowledged).toBe(true)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(target)
+    command.resolve()
+    await write
+  })
+
+  it('keeps commands ordered and prevents an older failure from reverting a newer target', async () => {
+    const { client, handler, service } = build()
+    const arm = Promise.withResolvers<void>()
+    client.arm.mockReturnValueOnce(arm.promise)
+    await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    await handler.setTargetState(HAP_SECURITY.DISARMED)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.disarm).not.toHaveBeenCalled()
+    arm.reject(new Error('timed out'))
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.disarm).toHaveBeenCalledTimes(1)
     expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(0)
+  })
+
+  it('rejects invalid targets before accepting a command', async () => {
+    const { client, handler } = build()
+    await expect(handler.setTargetState(99)).rejects.toBeInstanceOf(hap.HapStatusError)
+    expect(client.arm).not.toHaveBeenCalled()
   })
 
   it('applies websocket events', () => {

@@ -61,4 +61,65 @@ describe('partition commands', () => {
     await client.disarm('103238342-1')
     expect(JSON.parse(calls.find(c => c.url.pathname === `${P}/disarm`)!.body)).toMatchObject({ statePollOnly: false, forceBypass: false })
   })
+  it.each(['arm', 'disarm'])('retries %s once after an HTTP timeout', async (command) => {
+    let attempts = 0
+    const { client, partition } = await loggedIn([{
+      method: 'POST',
+      path: `${P}/${command === 'arm' ? 'armAway' : 'disarm'}`,
+      reply: () => {
+        if (++attempts === 1) {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+        }
+        return { json: { data: null } }
+      },
+    }])
+    await (command === 'arm' ? client.arm(partition, 'away') : client.disarm(partition.id))
+    expect(attempts).toBe(2)
+  })
+
+  it('stops after the second timeout', async () => {
+    let attempts = 0
+    const { client, partition } = await loggedIn([{
+      method: 'POST',
+      path: `${P}/armAway`,
+      reply: () => {
+        attempts++
+        throw new DOMException('timeout', 'TimeoutError')
+      },
+    }])
+    await expect(client.arm(partition, 'away')).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(attempts).toBe(2)
+  })
+
+  it('does not retry an unrelated network error', async () => {
+    let attempts = 0
+    const { client, partition } = await loggedIn([{
+      method: 'POST',
+      path: `${P}/armAway`,
+      reply: () => {
+        attempts++
+        throw new TypeError('fetch failed')
+      },
+    }])
+    await expect(client.arm(partition, 'away')).rejects.toThrow('fetch failed')
+    expect(attempts).toBe(1)
+  })
+
+  it('renews an expired session after a timeout retry without resetting the timeout budget', async () => {
+    let attempts = 0
+    const { client, partition, calls } = await loggedIn([{
+      method: 'POST',
+      path: `${P}/armAway`,
+      reply: () => {
+        attempts++
+        if (attempts === 1 || attempts === 3) {
+          throw new DOMException('timeout', 'TimeoutError')
+        }
+        return { status: 401 }
+      },
+    }])
+    await expect(client.arm(partition, 'away')).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(attempts).toBe(3)
+    expect(calls.filter(c => c.url.pathname === '/web/Default.aspx')).toHaveLength(2)
+  })
 })

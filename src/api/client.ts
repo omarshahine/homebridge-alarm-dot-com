@@ -331,6 +331,23 @@ export class AlarmDotComClient extends EventEmitter {
     return resources
   }
 
+  /** Desired-state commands may retry a timeout once, without retrying arbitrary POSTs. */
+  private async partitionCommand(path: string, body: unknown): Promise<void> {
+    let retriedTimeout = false
+    await this.withSession(async () => {
+      try {
+        await this.http.request(path, { method: 'POST', json: body })
+      } catch (error) {
+        if (retriedTimeout || !(error instanceof Error) || error.name !== 'TimeoutError') {
+          throw error
+        }
+        retriedTimeout = true
+        this.logger.warn(`Alarm.com command ${path.split('/').at(-1)} timed out; retrying once`)
+        await this.http.request(path, { method: 'POST', json: body })
+      }
+    })
+  }
+
   async arm(partition: Partition, mode: ArmMode, options: ArmOptions = {}): Promise<void> {
     const { body, dropped } = buildArmBody(partition, mode, options)
     if (dropped.length > 0) {
@@ -339,11 +356,11 @@ export class AlarmDotComClient extends EventEmitter {
     const action = mode === 'away' ? 'armAway' : 'armStay'
     const path = `${DEVICES_PATH}/partitions/${partition.id}/${action}`
     try {
-      await this.withSession(() => this.http.request(path, { method: 'POST', json: body }))
+      await this.partitionCommand(path, body)
     } catch (error) {
       if (error instanceof ValidationError && body.forceBypass) {
         this.logger.debug(`Alarm.com rejected forceBypass for "${partition.name}" (nothing to bypass); retrying without it`)
-        await this.withSession(() => this.http.request(path, { method: 'POST', json: { ...body, forceBypass: false } }))
+        await this.partitionCommand(path, { ...body, forceBypass: false })
         return
       }
       throw error
@@ -352,7 +369,7 @@ export class AlarmDotComClient extends EventEmitter {
   }
 
   async disarm(partitionId: string): Promise<void> {
-    await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, { method: 'POST', json: DISARM_BODY }))
+    await this.partitionCommand(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, DISARM_BODY)
     this.logger.info(`Sent disarm to partition ${partitionId}`)
   }
 

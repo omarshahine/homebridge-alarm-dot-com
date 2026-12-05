@@ -23,6 +23,8 @@ export class PartitionAccessory {
   private current: Partition
   private pendingTarget?: { value: number, since: number }
   private lastKnownCurrent?: number
+  private commandQueue = Promise.resolve()
+  private commandSequence = 0
 
   constructor(private readonly deps: PartitionDeps, private readonly accessory: AccessoryLike, partition: Partition) {
     this.id = partition.id
@@ -102,23 +104,39 @@ export class PartitionAccessory {
     if (!mode) {
       throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
+    const sequence = ++this.commandSequence
     this.pendingTarget = { value, since: Date.now() }
-    try {
-      if (mode === 'disarm') {
-        await client.disarm(this.current.id)
-      } else {
-        await client.arm(this.current, mode, armingModes[mode])
-      }
-    } catch (error) {
-      this.pendingTarget = undefined
-      log.error(`Failed to ${mode === 'disarm' ? 'disarm' : `arm (${mode})`} "${this.current.name}": ${describeError(error)}`)
-      throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
-    }
-    // Update the characteristic to show the optimistic target
-    const { Characteristic } = this.deps.hap
-    this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, value)
-    if (value === HAP_SECURITY.DISARMED && this.lastKnownCurrent === HAP_SECURITY.ALARM_TRIGGERED) {
-      this.update({ ...this.current, hasActiveAlarm: false })
-    }
+    this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, value)
+
+    // Yield to HAP so it can acknowledge and cache the write before even an
+    // immediate command failure restores the confirmed target. Keep commands
+    // ordered so a delayed arm retry cannot overtake a later disarm request.
+    this.commandQueue = this.commandQueue
+      .then(() => new Promise<void>(resolve => setImmediate(resolve)))
+      .then(async () => {
+        try {
+          if (mode === 'disarm') {
+            await client.disarm(this.current.id)
+          } else {
+            await client.arm(this.current, mode, armingModes[mode])
+          }
+          if (sequence !== this.commandSequence) {
+            return
+          }
+          this.pendingTarget = { value, since: Date.now() }
+          if (value === HAP_SECURITY.DISARMED && this.lastKnownCurrent === HAP_SECURITY.ALARM_TRIGGERED) {
+            this.update({ ...this.current, hasActiveAlarm: false })
+          } else {
+            this.update(this.current)
+          }
+        } catch (error) {
+          log.error(`Failed to ${mode === 'disarm' ? 'disarm' : `arm (${mode})`} "${this.current.name}": ${describeError(error)}`)
+          if (sequence === this.commandSequence) {
+            this.pendingTarget = undefined
+            this.update(this.current)
+            this.setFault(true)
+          }
+        }
+      })
   }
 }
