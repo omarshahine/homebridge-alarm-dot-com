@@ -2,13 +2,15 @@ import { describe, expect, it } from 'vitest'
 
 import { AlarmDotComClient } from '../../src/api/client.js'
 import { ValidationError } from '../../src/api/errors.js'
+import { PartitionState } from '../../src/api/types.js'
 import { createFakeFetch } from '../helpers/fake-fetch.js'
+import { fixture } from '../helpers/fixtures.js'
 import { standardRoutes } from '../helpers/routes.js'
 
 const P = '/web/api/devices/partitions/103238342-1'
 
 async function loggedIn(extraRoutes: Parameters<typeof createFakeFetch>[0]) {
-  const fake = createFakeFetch([...standardRoutes(), ...extraRoutes])
+  const fake = createFakeFetch([...standardRoutes(), ...extraRoutes, { method: 'GET', path: P, reply: { json: fixture('partitions.json') } }])
   const client = new AlarmDotComClient({ username: 'u', password: 'p', fetch: fake.fetch })
   const snap = await client.getSnapshot()
   return { client, partition: snap.partitions[0], ...fake }
@@ -63,7 +65,11 @@ describe('partition commands', () => {
   })
   it.each(['arm', 'disarm'])('retries %s once after an HTTP timeout', async (command) => {
     let attempts = 0
-    const { client, partition } = await loggedIn([{
+    const { client, partition, calls } = await loggedIn([{
+      method: 'GET',
+      path: P,
+      reply: { json: { data: [{ id: '103238342-1', attributes: { state: command === 'arm' ? PartitionState.Disarmed : PartitionState.ArmedAway } }] } },
+    }, {
       method: 'POST',
       path: `${P}/${command === 'arm' ? 'armAway' : 'disarm'}`,
       reply: () => {
@@ -75,6 +81,7 @@ describe('partition commands', () => {
     }])
     await (command === 'arm' ? client.arm(partition, 'away') : client.disarm(partition.id))
     expect(attempts).toBe(2)
+    expect(calls.filter(c => c.method === 'GET' && c.url.pathname === P)).toHaveLength(2)
   })
 
   it('stops after the second timeout', async () => {
@@ -121,5 +128,38 @@ describe('partition commands', () => {
     await expect(client.arm(partition, 'away')).rejects.toMatchObject({ name: 'TimeoutError' })
     expect(attempts).toBe(3)
     expect(calls.filter(c => c.url.pathname === '/web/Default.aspx')).toHaveLength(2)
+  })
+  it.each([
+    ['arm', PartitionState.Disarmed, PartitionState.ArmedAway],
+    ['disarm', PartitionState.ArmedAway, PartitionState.Disarmed],
+  ] as const)('treats timed-out %s as success when the panel already reached the target', async (command, before, after) => {
+    let reads = 0
+    let posts = 0
+    const { client, partition } = await loggedIn([
+      { method: 'GET', path: P, reply: () => ({ json: { data: [{ id: '103238342-1', attributes: { state: ++reads === 1 ? before : after } }] } }) },
+      { method: 'POST', path: `${P}/${command === 'arm' ? 'armAway' : 'disarm'}`, reply: () => {
+        posts++
+        throw new DOMException('timeout', 'TimeoutError')
+      } },
+    ])
+    await (command === 'arm' ? client.arm(partition, 'away') : client.disarm(partition.id))
+    expect(reads).toBe(2)
+    expect(posts).toBe(1)
+  })
+
+  it.each(['arm', 'disarm'])('does not replay timed-out %s after another controller changes state', async (command) => {
+    let reads = 0
+    let posts = 0
+    const before = command === 'arm' ? PartitionState.Disarmed : PartitionState.ArmedAway
+    const { client, partition } = await loggedIn([
+      { method: 'GET', path: P, reply: () => ({ json: { data: [{ id: '103238342-1', attributes: { state: ++reads === 1 ? before : PartitionState.ArmedStay } }] } }) },
+      { method: 'POST', path: `${P}/${command === 'arm' ? 'armAway' : 'disarm'}`, reply: () => {
+        posts++
+        throw new DOMException('timeout', 'TimeoutError')
+      } },
+    ])
+    await expect(command === 'arm' ? client.arm(partition, 'away') : client.disarm(partition.id)).rejects.toThrow(/state changed/)
+    expect(reads).toBe(2)
+    expect(posts).toBe(1)
   })
 })

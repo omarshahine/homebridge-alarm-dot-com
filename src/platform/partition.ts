@@ -122,10 +122,10 @@ export class PartitionAccessory {
           } else {
             await client.arm(this.current, mode, armingModes[mode])
           }
-          if (sequence !== this.commandSequence) {
+          if (sequence !== this.commandSequence || this.pendingTarget?.value !== value) {
             return
           }
-          this.pendingTarget = { value, since: Date.now() }
+          this.pendingTarget.since = Date.now()
           if (value === HAP_SECURITY.DISARMED && this.lastKnownCurrent === HAP_SECURITY.ALARM_TRIGGERED) {
             this.update({ ...this.current, hasActiveAlarm: false })
           } else {
@@ -135,6 +135,8 @@ export class PartitionAccessory {
           log.error(`Failed to ${mode === 'disarm' ? 'disarm' : `arm (${mode})`} "${this.current.name}": ${describeError(error)}`)
           if (sequence === this.commandSequence) {
             this.pendingTarget = undefined
+            // Unknown is a fault, never evidence that a failed arm succeeded.
+            this.lastKnownTarget ??= HAP_SECURITY.DISARMED
             this.update(this.current)
             this.setFault(true)
           }

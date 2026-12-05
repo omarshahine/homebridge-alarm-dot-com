@@ -108,6 +108,7 @@ describe('eventStream', () => {
     const fake = createFakeFetch([
       ...standardRoutes(),
       { path: '/web/api/websockets/token', reply: () => token.promise },
+      { method: 'GET', path: '/web/api/devices/partitions/103238342-1', reply: { json: { data: [{ id: '103238342-1', attributes: { state: PartitionState.Disarmed } }] } } },
       { method: 'POST', path: '/web/api/devices/partitions/103238342-1/armAway', reply: { json: { data: null } } },
     ])
     const client = new AlarmDotComClient({ username: 'u', password: 'p', fetch: fake.fetch })

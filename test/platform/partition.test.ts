@@ -158,6 +158,43 @@ describe('partitionAccessory', () => {
     expect(client.arm).not.toHaveBeenCalled()
   })
 
+  it('does not reinstate an old target after confirming and superseding websocket events', async () => {
+    const { client, handler, service } = build()
+    const command = Promise.withResolvers<void>()
+    client.arm.mockReturnValueOnce(command.promise)
+    await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    handler.applyEvent({ deviceId: '1-1', eventType: 10, partitionState: PartitionState.ArmedAway })
+    handler.applyEvent({ deviceId: '1-1', eventType: 8, partitionState: PartitionState.Disarmed })
+    command.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+  })
+
+  it('preserves a new alarm event after disarm confirmation but before the response', async () => {
+    const { client, handler, service } = build({ state: PartitionState.ArmedAway })
+    const command = Promise.withResolvers<void>()
+    client.disarm.mockReturnValueOnce(command.promise)
+    await handler.setTargetState(HAP_SECURITY.DISARMED)
+    await vi.advanceTimersByTimeAsync(0)
+    handler.applyEvent({ deviceId: '1-1', eventType: 8, partitionState: PartitionState.Disarmed })
+    handler.applyEvent({ deviceId: '1-1', eventType: 1, alarm: 'triggered' })
+    command.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+  })
+
+  it('rolls back a failed arm when the first panel state was Unknown', async () => {
+    const { client, handler, service } = build({ state: PartitionState.Unknown })
+    client.arm.mockRejectedValueOnce(new Error('failed'))
+    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    handler.update(partition({ state: PartitionState.Unknown }))
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+  })
+
   it('applies websocket events', () => {
     const { handler, service } = build()
     handler.applyEvent({ deviceId: '1-1', eventType: 10, partitionState: PartitionState.ArmedAway })

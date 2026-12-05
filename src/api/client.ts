@@ -8,7 +8,7 @@ import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidO
 import { HttpSession, TWO_FACTOR_COOKIE } from './http.js'
 import { parseLoginForm } from './login-page.js'
 import { parseIdentity, parsePartition, parseSensor, parseSystem, parseTwoFactorStatus, resourcesOf } from './parsers.js'
-import { OtpMethod, silentLogger } from './types.js'
+import { OtpMethod, PartitionState, silentLogger } from './types.js'
 
 export interface ClientOptions {
   username: string
@@ -331,21 +331,27 @@ export class AlarmDotComClient extends EventEmitter {
     return resources
   }
 
-  /** Desired-state commands may retry a timeout once, without retrying arbitrary POSTs. */
-  private async partitionCommand(path: string, body: unknown): Promise<void> {
-    let retriedTimeout = false
-    await this.withSession(async () => {
-      try {
-        await this.http.request(path, { method: 'POST', json: body })
-      } catch (error) {
-        if (retriedTimeout || !(error instanceof Error) || error.name !== 'TimeoutError') {
-          throw error
-        }
-        retriedTimeout = true
-        this.logger.warn(`Alarm.com command ${path.split('/').at(-1)} timed out; retrying once`)
-        await this.http.request(path, { method: 'POST', json: body })
+  /** Reconcile ambiguous timeouts before considering a single command retry. */
+  private async partitionCommand(partitionId: string, action: string, target: PartitionState, body: unknown): Promise<void> {
+    const before = await this.getPartition(partitionId)
+    const path = `${DEVICES_PATH}/partitions/${partitionId}/${action}`
+    const send = () => this.withSession(() => this.http.request(path, { method: 'POST', json: body }))
+    try {
+      await send()
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== 'TimeoutError') {
+        throw error
       }
-    })
+      const after = await this.getPartition(partitionId)
+      if (after.state === target) {
+        return
+      }
+      if (after.state !== before.state || before.state === PartitionState.Unknown || before.state === PartitionState.Hidden) {
+        throw new AlarmDotComError(`Alarm.com command ${action} timed out and panel state changed or is unknown; not retrying`)
+      }
+      this.logger.warn(`Alarm.com command ${action} timed out with unchanged panel state; retrying once`)
+      await send()
+    }
   }
 
   async arm(partition: Partition, mode: ArmMode, options: ArmOptions = {}): Promise<void> {
@@ -354,13 +360,13 @@ export class AlarmDotComClient extends EventEmitter {
       this.logger.debug(`Partition "${partition.name}" does not support ${dropped.join(', ')} for ${mode}; arming without them`)
     }
     const action = mode === 'away' ? 'armAway' : 'armStay'
-    const path = `${DEVICES_PATH}/partitions/${partition.id}/${action}`
+    const target = mode === 'away' ? PartitionState.ArmedAway : mode === 'night' ? PartitionState.ArmedNight : PartitionState.ArmedStay
     try {
-      await this.partitionCommand(path, body)
+      await this.partitionCommand(partition.id, action, target, body)
     } catch (error) {
       if (error instanceof ValidationError && body.forceBypass) {
         this.logger.debug(`Alarm.com rejected forceBypass for "${partition.name}" (nothing to bypass); retrying without it`)
-        await this.partitionCommand(path, { ...body, forceBypass: false })
+        await this.partitionCommand(partition.id, action, target, { ...body, forceBypass: false })
         return
       }
       throw error
@@ -369,7 +375,7 @@ export class AlarmDotComClient extends EventEmitter {
   }
 
   async disarm(partitionId: string): Promise<void> {
-    await this.partitionCommand(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, DISARM_BODY)
+    await this.partitionCommand(partitionId, 'disarm', PartitionState.Disarmed, DISARM_BODY)
     this.logger.info(`Sent disarm to partition ${partitionId}`)
   }
 
