@@ -69,9 +69,12 @@ export class PartitionAccessory {
     }
     const confirmed = partitionTargetState(partition.state)
     this.lastKnownTarget = confirmed ?? this.lastKnownTarget
+    if (confirmed !== undefined) {
+      this.fallbackTarget = undefined
+    }
     if (this.pendingTarget) {
       const expired = this.pendingTarget.since !== undefined && Date.now() - this.pendingTarget.since > PENDING_TARGET_TTL_MS
-      if (confirmed === this.pendingTarget.value || expired) {
+      if ((this.pendingTarget.since !== undefined && confirmed === this.pendingTarget.value) || expired) {
         this.pendingTarget = undefined
       }
     }
@@ -108,6 +111,9 @@ export class PartitionAccessory {
       throw new hap.HapStatusError(hap.HAPStatus.INVALID_VALUE_IN_REQUEST)
     }
     const sequence = ++this.commandSequence
+    if (!this.pendingTarget && this.lastKnownTarget === undefined) {
+      this.fallbackTarget ??= previousTarget
+    }
     this.pendingTarget = { value }
     this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, value)
 
@@ -154,8 +160,7 @@ export class PartitionAccessory {
           if (sequence === this.commandSequence) {
             if (this.pendingTarget?.value === value) {
               this.pendingTarget = undefined
-              const rollbackTarget = this.lastKnownTarget ?? previousTarget
-              this.fallbackTarget = previousTarget
+              const rollbackTarget = this.lastKnownTarget ?? this.fallbackTarget ?? previousTarget
               this.service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, rollbackTarget)
             }
             this.setFault(true)
