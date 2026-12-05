@@ -25,7 +25,7 @@ function partition(overrides: Partial<Partition> = {}): Partition {
 }
 
 function build(overrides: Partial<Partition> = {}) {
-  const client = { arm: vi.fn(async () => {}), disarm: vi.fn(async () => {}) }
+  const client = { arm: vi.fn(async () => {}), disarm: vi.fn(async () => {}), getPartition: vi.fn(async () => partition(overrides)) }
   const accessory = makeAccessory('Home', '1-1')
   const handler = new PartitionAccessory({ hap, log: silentLogger, client, armingModes: DEFAULT_ARMING_MODES }, accessory, partition(overrides))
   const service = accessory.getService(hap.Service.SecuritySystem)!
@@ -184,15 +184,66 @@ describe('partitionAccessory', () => {
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
   })
 
-  it('rolls back a failed arm when the first panel state was Unknown', async () => {
+  it.each([
+    [HAP_SECURITY.DISARMED, HAP_SECURITY.AWAY_ARM],
+    [HAP_SECURITY.AWAY_ARM, HAP_SECURITY.DISARMED],
+  ])('restores cached target %s after a definite failure from Unknown', async (previous, target) => {
     const { client, handler, service } = build({ state: PartitionState.Unknown })
-    client.arm.mockRejectedValueOnce(new Error('failed'))
-    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(HAP_SECURITY.AWAY_ARM)
+    service.updateCharacteristic(hap.Characteristic.SecuritySystemTargetState, previous)
+    client.arm.mockRejectedValueOnce(new Error('rejected'))
+    client.disarm.mockRejectedValueOnce(new Error('rejected'))
+    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(target)
     await vi.advanceTimersByTimeAsync(0)
-    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(previous)
     expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
     handler.update(partition({ state: PartitionState.Unknown }))
-    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.DISARMED)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(previous)
+  })
+
+  it('leaves a timeout unconfirmed and sets both states from the immediate refresh', async () => {
+    const { client, service } = build()
+    const refresh = Promise.withResolvers<Partition>()
+    client.getPartition.mockReturnValueOnce(refresh.promise)
+    client.arm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
+    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.arm).toHaveBeenCalledTimes(1)
+    expect(client.getPartition).toHaveBeenCalledWith('1-1')
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.AWAY_ARM)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.DISARMED)
+    refresh.resolve(partition({ state: PartitionState.ArmedStay }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.STAY_ARM)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.STAY_ARM)
+  })
+
+  it('accepts websocket state after a timeout refresh fails', async () => {
+    const { client, handler, service } = build()
+    client.arm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
+    client.getPartition.mockRejectedValueOnce(new Error('offline'))
+    await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    handler.applyEvent({ deviceId: '1-1', eventType: 9, partitionState: PartitionState.ArmedStay })
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.STAY_ARM)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.STAY_ARM)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(0)
+  })
+
+  it('never clears an active alarm on a disarm timeout', async () => {
+    const { client, service } = build({ state: PartitionState.Disarmed, hasActiveAlarm: true })
+    const refresh = Promise.withResolvers<Partition>()
+    client.getPartition.mockReturnValueOnce(refresh.promise)
+    client.disarm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
+    await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(HAP_SECURITY.DISARMED)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    refresh.resolve(partition({ state: PartitionState.Disarmed, hasActiveAlarm: true }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+    expect(client.disarm).toHaveBeenCalledTimes(1)
   })
 
   it('applies websocket events', () => {
