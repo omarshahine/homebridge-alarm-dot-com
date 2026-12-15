@@ -29,6 +29,8 @@ export class PartitionAccessory {
   private commandQueue = Promise.resolve()
   private commandSequence = 0
   private eventRevision = 0
+  private stateRevision = 0
+  private alarmRevision = 0
 
   constructor(private readonly deps: PartitionDeps, private readonly accessory: AccessoryLike, partition: Partition) {
     this.id = partition.id
@@ -63,7 +65,13 @@ export class PartitionAccessory {
     return this.eventRevision
   }
 
-  update(partition: Partition): void {
+  update(partition: Partition, readRevision = this.liveRevision): void {
+    partition = {
+      ...partition,
+      state: this.stateRevision > readRevision ? this.current.state : partition.state,
+      desiredState: this.stateRevision > readRevision ? this.current.desiredState : partition.desiredState,
+      hasActiveAlarm: this.alarmRevision > readRevision ? this.current.hasActiveAlarm : partition.hasActiveAlarm,
+    }
     const { Characteristic } = this.deps.hap
     this.current = partition
     this.service.getCharacteristic(Characteristic.SecuritySystemTargetState).setProps({ validValues: validTargetStates(partition) })
@@ -92,17 +100,15 @@ export class PartitionAccessory {
   }
 
   applyEvent(event: DeviceEvent): void {
-    if (event.partitionState !== undefined || event.alarm === 'triggered' || event.alarm === 'cancelled') {
-      this.eventRevision++
-    }
     if (event.partitionState !== undefined) {
+      this.stateRevision = ++this.eventRevision
+      this.alarmRevision = this.stateRevision
       this.update({ ...this.current, state: event.partitionState, desiredState: event.partitionState, hasActiveAlarm: false })
       return
     }
-    if (event.alarm === 'triggered') {
-      this.update({ ...this.current, hasActiveAlarm: true })
-    } else if (event.alarm === 'cancelled') {
-      this.update({ ...this.current, hasActiveAlarm: false })
+    if (event.alarm === 'triggered' || event.alarm === 'cancelled') {
+      this.alarmRevision = ++this.eventRevision
+      this.update({ ...this.current, hasActiveAlarm: event.alarm === 'triggered' })
     } else if (event.alarm === 'pending') {
       this.deps.log.info(`"${this.current.name}": alarm pending`)
     }
@@ -162,11 +168,7 @@ export class PartitionAccessory {
             }
             const revision = this.liveRevision
             void client.getPartition(this.current.id)
-              .then((partition) => {
-                if (revision === this.liveRevision) {
-                  this.update(partition)
-                }
-              })
+              .then(partition => this.update(partition, revision))
               .catch(error => log.warn(`Could not refresh "${this.current.name}" after unconfirmed command: ${describeError(error)}`))
             return
           }

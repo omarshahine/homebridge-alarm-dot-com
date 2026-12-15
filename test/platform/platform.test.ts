@@ -85,6 +85,38 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
+  it('preserves live state and tamper while applying a single-device refresh', async () => {
+    const routes = routesWithSocket()
+    const { platform, registered } = await boot({}, routes)
+    const accessory = registered.find(a => a.displayName === 'Front Door')!
+    const id = String(accessory.context.id)
+    const [unitId, deviceId] = id.split('-').map(Number)
+    const route = routes.find(route => route.path === `/web/api/devices/sensors/${id}`)!
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    route.reply = () => {
+      started.resolve()
+      return refresh.promise
+    }
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const send = (eventType: number) => socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
+    send(100)
+    await vi.advanceTimersByTimeAsync(2_500)
+    await started.promise
+    send(15)
+    send(7)
+    const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
+    sensor.attributes.lowBattery = true
+    refresh.resolve({ json: { data: sensor } })
+    await vi.advanceTimersByTimeAsync(0)
+    const service = accessory.getService(hap.Service.ContactSensor)!
+    expect(value(service, hap.Characteristic.ContactSensorState)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusTampered)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusLowBattery)).toBe(1)
+    platform.shutdown()
+  })
+
   it('reconciles after a long websocket outage but not after a routine idle-drop reconnect', async () => {
     const { platform, calls } = await boot()
     const systemCalls = () => calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length
@@ -152,6 +184,10 @@ describe('alarmDotComPlatform', () => {
       started.resolve()
       return refresh.promise
     }
+    const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
+    sensors.data[0].attributes.lowBattery = true
+    sensors.data[0].attributes.isBypassed = true
+    routes.find(route => route.path === '/web/api/devices/sensors')!.reply = { json: sensors }
     const reconcile = platform.reconcile()
     await started.promise
     const panelAccessory = registered.find(a => a.displayName === 'Home')!
@@ -162,10 +198,18 @@ describe('alarmDotComPlatform', () => {
     }
     const service = panelAccessory.getService(hap.Service.SecuritySystem)!
     const door = doorAccessory.getService(hap.Service.ContactSensor)!
-    refresh.resolve({ json: fixture('partitions.json') })
+    const partitions = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('partitions.json')
+    partitions.data[0].attributes.needsClearIssuesPrompt = true
+    partitions.data[0].attributes.state = PartitionState.ArmedStay
+    partitions.data[0].attributes.desiredState = PartitionState.ArmedStay
+    refresh.resolve({ json: partitions })
     await reconcile
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(hap.Characteristic.SecuritySystemTargetState.STAY_ARM)
+    expect(value(door, hap.Characteristic.StatusLowBattery)).toBe(1)
+    expect(value(door, hap.Characteristic.StatusActive)).toBe(false)
 
     await platform.reconcile()
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).not.toBe(hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)

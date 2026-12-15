@@ -21,6 +21,9 @@ export class SensorAccessory {
   private readonly service: Service
   private current: Sensor
   private eventRevision = 0
+  private stateRevision = 0
+  private bypassRevision = 0
+  private tamperRevision = 0
 
   constructor(private readonly deps: AccessoryContext, private readonly accessory: AccessoryLike, sensor: Sensor, readonly kind: SensorServiceKind) {
     this.id = sensor.id
@@ -61,13 +64,21 @@ export class SensorAccessory {
     return this.eventRevision
   }
 
-  update(sensor: Sensor): void {
+  update(sensor: Sensor, readRevision = this.liveRevision): void {
+    // Merge REST fields with any live fields updated since the read began.
+    sensor = {
+      ...sensor,
+      state: this.stateRevision > readRevision ? this.current.state : sensor.state,
+      isBypassed: this.bypassRevision > readRevision ? this.current.isBypassed : sensor.isBypassed,
+    }
     const { Service, Characteristic } = this.deps.hap
     this.current = sensor
     this.applyState(sensor.state)
     this.service.updateCharacteristic(Characteristic.StatusLowBattery, sensor.lowBattery ? 1 : 0)
     this.service.updateCharacteristic(Characteristic.StatusActive, !sensor.isBypassed)
-    this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.NOT_TAMPERED)
+    if (this.tamperRevision <= readRevision) {
+      this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.NOT_TAMPERED)
+    }
     this.setFault(sensor.isMalfunctioning)
     if (sensor.batteryLevel !== null) {
       const battery = this.accessory.getService(Service.Battery) ?? this.accessory.addService(Service.Battery, `${sensor.name} Battery`)
@@ -78,18 +89,17 @@ export class SensorAccessory {
   }
 
   applyEvent(event: DeviceEvent): void {
-    if (event.sensorState !== undefined || event.bypassed !== undefined || event.tampered) {
-      this.eventRevision++
-    }
     const { Characteristic } = this.deps.hap
     if (event.sensorState !== undefined) {
-      this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.NOT_TAMPERED)
+      this.stateRevision = ++this.eventRevision
       this.update({ ...this.current, state: event.sensorState })
     }
     if (event.bypassed !== undefined) {
+      this.bypassRevision = ++this.eventRevision
       this.update({ ...this.current, isBypassed: event.bypassed })
     }
     if (event.tampered) {
+      this.tamperRevision = ++this.eventRevision
       this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.TAMPERED)
       this.deps.log.warn(`"${this.current.name}" reported tamper`)
     }

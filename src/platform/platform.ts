@@ -269,10 +269,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     for (const device of plan.keep) {
       const handler = this.handlers.get(device.id)
       if (handler) {
-        // A live update received while the snapshot was in flight takes precedence for this device.
-        if (handler.liveRevision === (revisions.get(handler) ?? 0)) {
-          handler.update(device.device as never)
-        }
+        handler.update(device.device as never, revisions.get(handler) ?? 0)
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -324,8 +321,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         const device = handler instanceof PartitionAccessory
           ? await this.client.getPartition(handler.id)
           : await this.client.getSensor(handler.id, handler.sensorKind)
-        if (!this.stopped && this.handlers.get(handler.id) === handler && handler.liveRevision === revision) {
-          handler.update(device as never)
+        if (!this.stopped && this.handlers.get(handler.id) === handler) {
+          handler.update(device as never, revision)
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)
