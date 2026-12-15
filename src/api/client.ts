@@ -282,12 +282,13 @@ export class AlarmDotComClient extends EventEmitter {
     return parseSystem(res.body)
   }
 
-  async getSnapshot(): Promise<DeviceSnapshot> {
+  /** onReadStart runs with the requested IDs immediately before each device batch GET. */
+  async getSnapshot(onReadStart?: (ids: readonly string[]) => void): Promise<DeviceSnapshot> {
     const system = await this.getSystem()
     const [partitionResources, sensorResources, waterResources] = await Promise.all([
-      this.fetchCollection('partitions', system.partitionIds),
-      this.fetchCollection('sensors', system.sensorIds),
-      this.fetchCollection('waterSensors', system.waterSensorIds),
+      this.fetchCollection('partitions', system.partitionIds, onReadStart),
+      this.fetchCollection('sensors', system.sensorIds, onReadStart),
+      this.fetchCollection('waterSensors', system.waterSensorIds, onReadStart),
     ])
     return {
       system,
@@ -312,13 +313,16 @@ export class AlarmDotComClient extends EventEmitter {
     return parseSensor(resource, kind)
   }
 
-  private async fetchCollection(collection: string, ids: string[]): Promise<JsonApiResource[]> {
+  private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<JsonApiResource[]> {
     const resources: JsonApiResource[] = []
     for (let i = 0; i < ids.length; i += BATCH_SIZE) {
       const chunk = ids.slice(i, i + BATCH_SIZE)
       const query = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join('&')
       try {
-        const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/${collection}?${query}`))
+        const res = await this.withSession(() => {
+          onReadStart?.(chunk)
+          return this.http.request(`${DEVICES_PATH}/${collection}?${query}`)
+        })
         resources.push(...resourcesOf(res.body))
       } catch (error) {
         if (error instanceof NotAuthorizedError) {

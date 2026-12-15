@@ -85,7 +85,7 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
-  it('preserves live state and tamper while applying a single-device refresh', async () => {
+  it('preserves live state, bypass, and tamper while applying a single-device refresh', async () => {
     const routes = routesWithSocket()
     const { platform, registered } = await boot({}, routes)
     const accessory = registered.find(a => a.displayName === 'Front Door')!
@@ -105,6 +105,7 @@ describe('alarmDotComPlatform', () => {
     await vi.advanceTimersByTimeAsync(2_500)
     await started.promise
     send(15)
+    send(13)
     send(7)
     const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
     sensor.attributes.lowBattery = true
@@ -112,6 +113,7 @@ describe('alarmDotComPlatform', () => {
     await vi.advanceTimersByTimeAsync(0)
     const service = accessory.getService(hap.Service.ContactSensor)!
     expect(value(service, hap.Characteristic.ContactSensorState)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusActive)).toBe(false)
     expect(value(service, hap.Characteristic.StatusTampered)).toBe(1)
     expect(value(service, hap.Characteristic.StatusLowBattery)).toBe(1)
     platform.shutdown()
@@ -172,7 +174,36 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
-  it('preserves newer websocket state per device during a full reconcile', async () => {
+  it('accepts device data read after a live event during the system lookup', async () => {
+    const routes = routesWithSocket()
+    const { platform, registered } = await boot({}, routes)
+    const route = routes.find(route => String(route.path).startsWith('/web/api/systems/systems/'))!
+    const system = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    route.reply = () => {
+      started.resolve()
+      return system.promise
+    }
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const accessory = registered.find(a => a.displayName === 'Front Door')!
+    const [unitId, deviceId] = String(accessory.context.id).split('-').map(Number)
+    const door = accessory.getService(hap.Service.ContactSensor)!
+    const reconcile = platform.reconcile()
+    await started.promise
+    socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: 15, EventValue: 0 })
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
+
+    system.resolve({ json: fixture('system.json') })
+    await reconcile
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
+    platform.shutdown()
+  })
+
+  it.each([
+    { event: 1, current: hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED, target: hap.Characteristic.SecuritySystemTargetState.STAY_ARM },
+    { event: 10, current: hap.Characteristic.SecuritySystemCurrentState.AWAY_ARM, target: hap.Characteristic.SecuritySystemTargetState.AWAY_ARM },
+  ])('preserves newer websocket state per device during a full reconcile (event $event)', async ({ event, current, target }) => {
     const routes = routesWithSocket()
     const route = routes.find(route => route.path === '/web/api/devices/partitions')!
     const { platform, registered } = await boot({}, routes)
@@ -192,7 +223,7 @@ describe('alarmDotComPlatform', () => {
     await started.promise
     const panelAccessory = registered.find(a => a.displayName === 'Home')!
     const doorAccessory = registered.find(a => a.displayName === 'Front Door')!
-    for (const [accessory, eventType] of [[panelAccessory, 1], [doorAccessory, 15]] as const) {
+    for (const [accessory, eventType] of [[panelAccessory, event], [doorAccessory, 15]] as const) {
       const [unitId, deviceId] = String(accessory.context.id).split('-').map(Number)
       socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
     }
@@ -204,15 +235,15 @@ describe('alarmDotComPlatform', () => {
     partitions.data[0].attributes.desiredState = PartitionState.ArmedStay
     refresh.resolve({ json: partitions })
     await reconcile
-    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(current)
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
     expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
-    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(hap.Characteristic.SecuritySystemTargetState.STAY_ARM)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(target)
     expect(value(door, hap.Characteristic.StatusLowBattery)).toBe(1)
     expect(value(door, hap.Characteristic.StatusActive)).toBe(false)
 
     await platform.reconcile()
-    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).not.toBe(hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
     platform.shutdown()
   })

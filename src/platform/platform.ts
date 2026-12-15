@@ -169,8 +169,15 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
-      const revisions = new Map([...this.handlers.values()].map(handler => [handler, handler.liveRevision]))
-      const snapshot = await this.client.getSnapshot()
+      const revisions = new Map<Handler, number>()
+      const snapshot = await this.client.getSnapshot((ids) => {
+        for (const id of ids) {
+          const handler = this.handlers.get(id)
+          if (handler) {
+            revisions.set(handler, handler.liveRevision)
+          }
+        }
+      })
       if (!this.stopped) {
         this.applySnapshot(snapshot, revisions)
       }

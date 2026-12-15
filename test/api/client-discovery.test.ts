@@ -32,20 +32,30 @@ describe('discovery', () => {
     expect(client.isLoggedIn).toBe(true)
   })
 
-  it('batches ids 50 per request and skips empty collections', async () => {
+  it('signals the start of each 50-ID batch and skips empty collections', async () => {
     const routes = standardRoutes()
     const ids = Array.from({ length: 60 }, (_, i) => `103238342-${100 + i}`)
     const system = fixture<{ data: { relationships: Record<string, { data: unknown[] }> } }>('system.json')
     system.data.relationships.sensors.data = ids.map(id => ({ id, type: 'devices/sensor' }))
     system.data.relationships.waterSensors.data = []
     routes[4] = { method: 'GET', path: '/web/api/systems/systems/13276704', reply: { json: system } }
+    const order: Array<[string, number]> = []
     routes[6] = {
       method: 'GET',
       path: '/web/api/devices/sensors',
-      reply: req => ({ json: { data: req.url.searchParams.getAll('ids[]').map(id => ({ id, type: 'devices/sensor', attributes: { description: id, deviceType: 1, state: 1 } })) } }),
+      reply: (req) => {
+        const requested = req.url.searchParams.getAll('ids[]')
+        order.push(['GET', requested.length])
+        return { json: { data: requested.map(id => ({ id, type: 'devices/sensor', attributes: { description: id, deviceType: 1, state: 1 } })) } }
+      },
     }
     const { client, calls } = makeClient(routes)
-    const snap = await client.getSnapshot()
+    const snap = await client.getSnapshot((batch) => {
+      if (ids.includes(batch[0])) {
+        order.push(['start', batch.length])
+      }
+    })
+    expect(order).toEqual([['start', 50], ['GET', 50], ['start', 10], ['GET', 10]])
     expect(snap.sensors).toHaveLength(60)
     const sensorCalls = calls.filter(c => c.url.pathname === '/web/api/devices/sensors')
     expect(sensorCalls.map(c => c.url.searchParams.getAll('ids[]').length)).toEqual([50, 10])
