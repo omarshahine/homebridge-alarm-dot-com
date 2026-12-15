@@ -4,7 +4,7 @@ import type { ArmMode, ArmOptions, DeviceSnapshot, Identity, JsonApiResource, Lo
 import { EventEmitter } from 'node:events'
 
 import { buildArmBody, DISARM_BODY } from './arming.js'
-import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, NotAuthorizedError, OtpRequiredError, SessionExpiredError, UnexpectedResponseError, ValidationError } from './errors.js'
+import { AccountLockedError, AlarmDotComError, InvalidCredentialsError, InvalidOtpError, MfaSetupRequiredError, NotAuthorizedError, OtpRequiredError, SessionExpiredError, UnconfirmedCommandError, UnexpectedResponseError, ValidationError } from './errors.js'
 import { HttpSession, TWO_FACTOR_COOKIE } from './http.js'
 import { parseLoginForm } from './login-page.js'
 import { parseIdentity, parsePartition, parseSensor, parseSystem, parseTwoFactorStatus, resourcesOf } from './parsers.js'
@@ -282,12 +282,13 @@ export class AlarmDotComClient extends EventEmitter {
     return parseSystem(res.body)
   }
 
-  async getSnapshot(): Promise<DeviceSnapshot> {
+  /** onReadStart runs with the requested IDs immediately before each device batch GET. */
+  async getSnapshot(onReadStart?: (ids: readonly string[]) => void): Promise<DeviceSnapshot> {
     const system = await this.getSystem()
     const [partitionResources, sensorResources, waterResources] = await Promise.all([
-      this.fetchCollection('partitions', system.partitionIds),
-      this.fetchCollection('sensors', system.sensorIds),
-      this.fetchCollection('waterSensors', system.waterSensorIds),
+      this.fetchCollection('partitions', system.partitionIds, onReadStart),
+      this.fetchCollection('sensors', system.sensorIds, onReadStart),
+      this.fetchCollection('waterSensors', system.waterSensorIds, onReadStart),
     ])
     return {
       system,
@@ -299,26 +300,33 @@ export class AlarmDotComClient extends EventEmitter {
     }
   }
 
-  async getPartition(id: string): Promise<Partition> {
-    const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${id}`))
+  async getPartition(id: string, onReadStart?: () => void): Promise<Partition> {
+    const res = await this.readDevices(`partitions/${id}`, onReadStart)
     const [resource] = resourcesOf(res.body)
     return parsePartition(resource)
   }
 
-  async getSensor(id: string, kind: SensorKind): Promise<Sensor> {
+  async getSensor(id: string, kind: SensorKind, onReadStart?: () => void): Promise<Sensor> {
     const collection = kind === 'water' ? 'waterSensors' : 'sensors'
-    const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/${collection}/${id}`))
+    const res = await this.readDevices(`${collection}/${id}`, onReadStart)
     const [resource] = resourcesOf(res.body)
     return parseSensor(resource, kind)
   }
 
-  private async fetchCollection(collection: string, ids: string[]): Promise<JsonApiResource[]> {
+  private readDevices(path: string, onReadStart?: () => void) {
+    return this.withSession(() => {
+      onReadStart?.()
+      return this.http.request(`${DEVICES_PATH}/${path}`)
+    })
+  }
+
+  private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<JsonApiResource[]> {
     const resources: JsonApiResource[] = []
     for (let i = 0; i < ids.length; i += BATCH_SIZE) {
       const chunk = ids.slice(i, i + BATCH_SIZE)
       const query = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join('&')
       try {
-        const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/${collection}?${query}`))
+        const res = await this.readDevices(`${collection}?${query}`, () => onReadStart?.(chunk))
         resources.push(...resourcesOf(res.body))
       } catch (error) {
         if (error instanceof NotAuthorizedError) {
@@ -339,11 +347,11 @@ export class AlarmDotComClient extends EventEmitter {
     const action = mode === 'away' ? 'armAway' : 'armStay'
     const path = `${DEVICES_PATH}/partitions/${partition.id}/${action}`
     try {
-      await this.withSession(() => this.http.request(path, { method: 'POST', json: body }))
+      await this.sendPartitionCommand(path, body)
     } catch (error) {
       if (error instanceof ValidationError && body.forceBypass) {
         this.logger.debug(`Alarm.com rejected forceBypass for "${partition.name}" (nothing to bypass); retrying without it`)
-        await this.withSession(() => this.http.request(path, { method: 'POST', json: { ...body, forceBypass: false } }))
+        await this.sendPartitionCommand(path, { ...body, forceBypass: false })
         return
       }
       throw error
@@ -352,8 +360,22 @@ export class AlarmDotComClient extends EventEmitter {
   }
 
   async disarm(partitionId: string): Promise<void> {
-    await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, { method: 'POST', json: DISARM_BODY }))
+    await this.sendPartitionCommand(`${DEVICES_PATH}/partitions/${partitionId}/disarm`, DISARM_BODY)
     this.logger.info(`Sent disarm to partition ${partitionId}`)
+  }
+
+  private async sendPartitionCommand(path: string, body: unknown): Promise<void> {
+    await this.withSession(async () => {
+      try {
+        await this.http.request(path, { method: 'POST', json: body })
+      } catch (error) {
+        // Fetch reports network and response-stream errors as TypeError.
+        if (error instanceof TypeError) {
+          throw new UnconfirmedCommandError(error)
+        }
+        throw error
+      }
+    })
   }
 
   /** Fetch a one-shot websocket token and build the connection URL. */

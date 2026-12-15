@@ -33,6 +33,13 @@ export class RateLimitedError extends AlarmDotComError {}
 export class ValidationError extends AlarmDotComError {}
 export class UnexpectedResponseError extends AlarmDotComError {}
 
+export class UnconfirmedCommandError extends Error {
+  constructor(cause: Error) {
+    super(cause.message, { cause })
+    this.name = 'UnconfirmedCommandError'
+  }
+}
+
 export class OtpRequiredError extends AlarmDotComError {
   readonly methods: OtpMethod[]
   readonly maskedEmail?: string

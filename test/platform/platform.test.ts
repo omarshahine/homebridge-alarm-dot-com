@@ -85,6 +85,89 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
+  it('preserves live state, bypass, and tamper while applying a single-device refresh', async () => {
+    const routes = routesWithSocket()
+    const { platform, registered } = await boot({}, routes)
+    const accessory = registered.find(a => a.displayName === 'Front Door')!
+    const id = String(accessory.context.id)
+    const [unitId, deviceId] = id.split('-').map(Number)
+    const route = routes.find(route => route.path === `/web/api/devices/sensors/${id}`)!
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    route.reply = () => {
+      started.resolve()
+      return refresh.promise
+    }
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const send = (eventType: number) => socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
+    send(100)
+    await vi.advanceTimersByTimeAsync(2_500)
+    await started.promise
+    send(15)
+    send(13)
+    send(7)
+    const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
+    sensor.attributes.lowBattery = true
+    refresh.resolve({ json: { data: sensor } })
+    await vi.advanceTimersByTimeAsync(0)
+    const service = accessory.getService(hap.Service.ContactSensor)!
+    expect(value(service, hap.Characteristic.ContactSensorState)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusActive)).toBe(false)
+    expect(value(service, hap.Characteristic.StatusTampered)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusLowBattery)).toBe(1)
+    platform.shutdown()
+  })
+
+  it.each(['scheduled sensor', 'unconfirmed command'] as const)('accepts the retried %s refresh after a live event during reauthentication', async (refreshKind) => {
+    const routes = routesWithSocket()
+    const { platform, registered } = await boot({}, routes)
+    const sensor = refreshKind === 'scheduled sensor'
+    const accessory = registered.find(a => a.displayName === (sensor ? 'Front Door' : 'Home'))!
+    const id = String(accessory.context.id)
+    const path = `/web/api/devices/${sensor ? 'sensors' : 'partitions'}/${id}`
+    const fixtureName = sensor ? 'sensors.json' : 'partitions.json'
+    const resource = fixture<{ data: unknown[] }>(fixtureName).data[0]
+    let attempts = 0
+    const read = { method: 'GET' as const, path, reply: () => ++attempts === 1 ? { status: 401 } : { json: { data: resource } } }
+    routes.unshift(read)
+
+    const login = routes.find(route => route.path === '/login')!
+    const original = login.reply
+    const loginStarted = Promise.withResolvers<void>()
+    const resumeLogin = Promise.withResolvers<void>()
+    login.reply = async (request) => {
+      loginStarted.resolve()
+      await resumeLogin.promise
+      return typeof original === 'function' ? original(request) : original
+    }
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const [unitId, deviceId] = id.split('-').map(Number)
+    const send = (eventType: number) => socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
+    const characteristic = sensor ? hap.Characteristic.ContactSensorState : hap.Characteristic.SecuritySystemCurrentState
+    const service = accessory.getService(sensor ? hap.Service.ContactSensor : hap.Service.SecuritySystem)!
+    if (sensor) {
+      send(100)
+    } else {
+      routes.push({ method: 'POST', path: `${path}/armAway`, reply: () => {
+        throw new TypeError('fetch failed')
+      } })
+      await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(hap.Characteristic.SecuritySystemTargetState.AWAY_ARM)
+    }
+    await vi.advanceTimersByTimeAsync(2_500)
+    await loginStarted.promise
+    expect(attempts).toBe(1)
+
+    send(sensor ? 15 : 1)
+    expect(value(service, characteristic)).toBe(sensor ? 1 : hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    resumeLogin.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(attempts).toBe(2)
+    expect(value(service, characteristic)).toBe(sensor ? 0 : hap.Characteristic.SecuritySystemCurrentState.DISARMED)
+    platform.shutdown()
+  })
+
   it('reconciles after a long websocket outage but not after a routine idle-drop reconnect', async () => {
     const { platform, calls } = await boot()
     const systemCalls = () => calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length
@@ -105,14 +188,17 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
-  it('sends one POST on timeout and resolves HAP states from an immediate partition refresh', async () => {
+  it.each([
+    new DOMException('timeout', 'TimeoutError'),
+    new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) }),
+  ])('sends one POST and reads panel state when the command response is lost (%s)', async (error) => {
     const refresh = Promise.withResolvers<{ json: unknown }>()
     const sequence: string[] = []
     const routes = routesWithSocket()
     routes.push(
       { method: 'POST', path: '/web/api/devices/partitions/103238342-1/armAway', reply: () => {
         sequence.push('POST')
-        throw new DOMException('timeout', 'TimeoutError')
+        throw error
       } },
       { method: 'GET', path: '/web/api/devices/partitions/103238342-1', reply: () => {
         sequence.push('refresh')
@@ -134,6 +220,80 @@ describe('alarmDotComPlatform', () => {
     expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(hap.Characteristic.SecuritySystemTargetState.STAY_ARM)
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
     expect(sequence).toEqual(['POST', 'refresh'])
+    platform.shutdown()
+  })
+
+  it('accepts device data read after a live event during the system lookup', async () => {
+    const routes = routesWithSocket()
+    const { platform, registered } = await boot({}, routes)
+    const route = routes.find(route => String(route.path).startsWith('/web/api/systems/systems/'))!
+    const system = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    route.reply = () => {
+      started.resolve()
+      return system.promise
+    }
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const accessory = registered.find(a => a.displayName === 'Front Door')!
+    const [unitId, deviceId] = String(accessory.context.id).split('-').map(Number)
+    const door = accessory.getService(hap.Service.ContactSensor)!
+    const reconcile = platform.reconcile()
+    await started.promise
+    socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: 15, EventValue: 0 })
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
+
+    system.resolve({ json: fixture('system.json') })
+    await reconcile
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
+    platform.shutdown()
+  })
+
+  it.each([
+    { event: 1, current: hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED, target: hap.Characteristic.SecuritySystemTargetState.STAY_ARM },
+    { event: 10, current: hap.Characteristic.SecuritySystemCurrentState.AWAY_ARM, target: hap.Characteristic.SecuritySystemTargetState.AWAY_ARM },
+  ])('preserves newer websocket state per device during a full reconcile (event $event)', async ({ event, current, target }) => {
+    const routes = routesWithSocket()
+    const route = routes.find(route => route.path === '/web/api/devices/partitions')!
+    const { platform, registered } = await boot({}, routes)
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    route.reply = () => {
+      started.resolve()
+      return refresh.promise
+    }
+    const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
+    sensors.data[0].attributes.lowBattery = true
+    sensors.data[0].attributes.isBypassed = true
+    routes.find(route => route.path === '/web/api/devices/sensors')!.reply = { json: sensors }
+    const reconcile = platform.reconcile()
+    await started.promise
+    const panelAccessory = registered.find(a => a.displayName === 'Home')!
+    const doorAccessory = registered.find(a => a.displayName === 'Front Door')!
+    for (const [accessory, eventType] of [[panelAccessory, event], [doorAccessory, 15]] as const) {
+      const [unitId, deviceId] = String(accessory.context.id).split('-').map(Number)
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
+    }
+    const service = panelAccessory.getService(hap.Service.SecuritySystem)!
+    const door = doorAccessory.getService(hap.Service.ContactSensor)!
+    const partitions = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('partitions.json')
+    partitions.data[0].attributes.needsClearIssuesPrompt = true
+    partitions.data[0].attributes.state = PartitionState.ArmedStay
+    partitions.data[0].attributes.desiredState = PartitionState.ArmedStay
+    refresh.resolve({ json: partitions })
+    await reconcile
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(current)
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
+    expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+    expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(target)
+    expect(value(door, hap.Characteristic.StatusLowBattery)).toBe(1)
+    expect(value(door, hap.Characteristic.StatusActive)).toBe(false)
+
+    await platform.reconcile()
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
     platform.shutdown()
   })
 

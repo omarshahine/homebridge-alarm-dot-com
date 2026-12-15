@@ -6,6 +6,7 @@ import type { AccessoryContext, AccessoryLike } from './accessory-types.js'
 import type { ArmingModeConfig } from './config.js'
 
 import { describeError } from '../api/client.js'
+import { UnconfirmedCommandError } from '../api/errors.js'
 import { PLUGIN_VERSION } from '../settings.js'
 import { HAP_SECURITY, partitionCurrentState, partitionTargetState, targetToArmMode, validTargetStates } from './mapping.js'
 
@@ -27,6 +28,9 @@ export class PartitionAccessory {
   private fallbackTarget?: number
   private commandQueue = Promise.resolve()
   private commandSequence = 0
+  private eventRevision = 0
+  private stateRevision = 0
+  private alarmRevision = 0
 
   constructor(private readonly deps: PartitionDeps, private readonly accessory: AccessoryLike, partition: Partition) {
     this.id = partition.id
@@ -57,7 +61,17 @@ export class PartitionAccessory {
     return this.current
   }
 
-  update(partition: Partition): void {
+  get liveRevision(): number {
+    return this.eventRevision
+  }
+
+  update(partition: Partition, readRevision = this.liveRevision): void {
+    partition = {
+      ...partition,
+      state: this.stateRevision > readRevision ? this.current.state : partition.state,
+      desiredState: this.stateRevision > readRevision ? this.current.desiredState : partition.desiredState,
+      hasActiveAlarm: this.alarmRevision > readRevision ? this.current.hasActiveAlarm : partition.hasActiveAlarm,
+    }
     const { Characteristic } = this.deps.hap
     this.current = partition
     this.service.getCharacteristic(Characteristic.SecuritySystemTargetState).setProps({ validValues: validTargetStates(partition) })
@@ -87,13 +101,14 @@ export class PartitionAccessory {
 
   applyEvent(event: DeviceEvent): void {
     if (event.partitionState !== undefined) {
+      this.stateRevision = ++this.eventRevision
+      this.alarmRevision = this.stateRevision
       this.update({ ...this.current, state: event.partitionState, desiredState: event.partitionState, hasActiveAlarm: false })
       return
     }
-    if (event.alarm === 'triggered') {
-      this.update({ ...this.current, hasActiveAlarm: true })
-    } else if (event.alarm === 'cancelled') {
-      this.update({ ...this.current, hasActiveAlarm: false })
+    if (event.alarm === 'triggered' || event.alarm === 'cancelled') {
+      this.alarmRevision = ++this.eventRevision
+      this.update({ ...this.current, hasActiveAlarm: event.alarm === 'triggered' })
     } else if (event.alarm === 'pending') {
       this.deps.log.info(`"${this.current.name}": alarm pending`)
     }
@@ -145,15 +160,18 @@ export class PartitionAccessory {
           }
         } catch (error) {
           const action = mode === 'disarm' ? 'disarm' : `arm (${mode})`
-          if (error instanceof Error && error.name === 'TimeoutError') {
+          if (error instanceof UnconfirmedCommandError || (error instanceof Error && error.name === 'TimeoutError')) {
             log.warn(`Unconfirmed ${action} "${this.current.name}": ${describeError(error)}; refreshing panel state without resending`)
             if (sequence === this.commandSequence) {
               this.pendingTarget = undefined
               this.setFault(true)
             }
-            void client.getPartition(this.current.id)
-              .then(partition => this.update(partition))
-              .catch(error => log.warn(`Could not refresh "${this.current.name}" after command timeout: ${describeError(error)}`))
+            let revision: number | undefined
+            void client.getPartition(this.current.id, () => {
+              revision = this.liveRevision
+            })
+              .then(partition => this.update(partition, revision))
+              .catch(error => log.warn(`Could not refresh "${this.current.name}" after unconfirmed command: ${describeError(error)}`))
             return
           }
           log.error(`Failed to ${action} "${this.current.name}": ${describeError(error)}`)

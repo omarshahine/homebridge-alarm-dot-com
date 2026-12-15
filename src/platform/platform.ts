@@ -169,8 +169,18 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
-      const snapshot = await this.client.getSnapshot()
-      this.applySnapshot(snapshot)
+      const revisions = new Map<Handler, number>()
+      const snapshot = await this.client.getSnapshot((ids) => {
+        for (const id of ids) {
+          const handler = this.handlers.get(id)
+          if (handler) {
+            revisions.set(handler, handler.liveRevision)
+          }
+        }
+      })
+      if (!this.stopped) {
+        this.applySnapshot(snapshot, revisions)
+      }
     } catch (error) {
       this.log.error(`Could not refresh Alarm.com devices: ${describeError(error)}`)
       this.setAllFault(true)
@@ -219,7 +229,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     return undefined
   }
 
-  private applySnapshot(snapshot: DeviceSnapshot): void {
+  private applySnapshot(snapshot: DeviceSnapshot, revisions: ReadonlyMap<Handler, number>): void {
     if (!this.config) {
       return
     }
@@ -266,7 +276,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     for (const device of plan.keep) {
       const handler = this.handlers.get(device.id)
       if (handler) {
-        handler.update(device.device as never)
+        handler.update(device.device as never, revisions.get(handler) ?? 0)
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -314,10 +324,15 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         return
       }
       try {
-        if (handler instanceof PartitionAccessory) {
-          handler.update(await this.client.getPartition(handler.id))
-        } else {
-          handler.update(await this.client.getSensor(handler.id, handler.sensorKind))
+        let revision: number | undefined
+        const onReadStart = () => {
+          revision = handler.liveRevision
+        }
+        const device = handler instanceof PartitionAccessory
+          ? await this.client.getPartition(handler.id, onReadStart)
+          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
+        if (!this.stopped && this.handlers.get(handler.id) === handler) {
+          handler.update(device as never, revision)
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)
