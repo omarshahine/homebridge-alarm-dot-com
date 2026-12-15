@@ -169,8 +169,11 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
+      const revisions = new Map([...this.handlers.values()].map(handler => [handler, handler.liveRevision]))
       const snapshot = await this.client.getSnapshot()
-      this.applySnapshot(snapshot)
+      if (!this.stopped) {
+        this.applySnapshot(snapshot, revisions)
+      }
     } catch (error) {
       this.log.error(`Could not refresh Alarm.com devices: ${describeError(error)}`)
       this.setAllFault(true)
@@ -219,7 +222,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     return undefined
   }
 
-  private applySnapshot(snapshot: DeviceSnapshot): void {
+  private applySnapshot(snapshot: DeviceSnapshot, revisions: ReadonlyMap<Handler, number>): void {
     if (!this.config) {
       return
     }
@@ -266,7 +269,10 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     for (const device of plan.keep) {
       const handler = this.handlers.get(device.id)
       if (handler) {
-        handler.update(device.device as never)
+        // A live update received while the snapshot was in flight takes precedence for this device.
+        if (handler.liveRevision === (revisions.get(handler) ?? 0)) {
+          handler.update(device.device as never)
+        }
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -314,10 +320,12 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         return
       }
       try {
-        if (handler instanceof PartitionAccessory) {
-          handler.update(await this.client.getPartition(handler.id))
-        } else {
-          handler.update(await this.client.getSensor(handler.id, handler.sensorKind))
+        const revision = handler.liveRevision
+        const device = handler instanceof PartitionAccessory
+          ? await this.client.getPartition(handler.id)
+          : await this.client.getSensor(handler.id, handler.sensorKind)
+        if (!this.stopped && this.handlers.get(handler.id) === handler && handler.liveRevision === revision) {
+          handler.update(device as never)
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)

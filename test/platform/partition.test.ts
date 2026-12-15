@@ -343,6 +343,21 @@ describe('partitionAccessory', () => {
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.STAY_ARM)
   })
 
+  it('preserves an alarm event received during a timeout refresh', async () => {
+    const { client, handler, service } = build()
+    const refresh = Promise.withResolvers<Partition>()
+    client.getPartition.mockReturnValueOnce(refresh.promise)
+    client.disarm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
+    await handler.setTargetState(HAP_SECURITY.DISARMED)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getPartition).toHaveBeenCalledOnce()
+
+    handler.applyEvent({ deviceId: '1-1', eventType: 1, alarm: 'triggered' })
+    refresh.resolve(partition())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.ALARM_TRIGGERED)
+  })
+
   it('accepts websocket state after a timeout refresh fails', async () => {
     const { client, handler, service } = build()
     client.arm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))

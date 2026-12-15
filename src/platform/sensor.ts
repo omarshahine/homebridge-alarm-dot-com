@@ -20,6 +20,7 @@ export class SensorAccessory {
   readonly sensorKind: SensorKind
   private readonly service: Service
   private current: Sensor
+  private eventRevision = 0
 
   constructor(private readonly deps: AccessoryContext, private readonly accessory: AccessoryLike, sensor: Sensor, readonly kind: SensorServiceKind) {
     this.id = sensor.id
@@ -56,6 +57,10 @@ export class SensorAccessory {
     return this.current
   }
 
+  get liveRevision(): number {
+    return this.eventRevision
+  }
+
   update(sensor: Sensor): void {
     const { Service, Characteristic } = this.deps.hap
     this.current = sensor
@@ -73,6 +78,9 @@ export class SensorAccessory {
   }
 
   applyEvent(event: DeviceEvent): void {
+    if (event.sensorState !== undefined || event.bypassed !== undefined || event.tampered) {
+      this.eventRevision++
+    }
     const { Characteristic } = this.deps.hap
     if (event.sensorState !== undefined) {
       this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.NOT_TAMPERED)

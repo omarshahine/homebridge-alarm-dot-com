@@ -105,14 +105,17 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
-  it('sends one POST on timeout and resolves HAP states from an immediate partition refresh', async () => {
+  it.each([
+    new DOMException('timeout', 'TimeoutError'),
+    new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) }),
+  ])('sends one POST and reads panel state when the command response is lost (%s)', async (error) => {
     const refresh = Promise.withResolvers<{ json: unknown }>()
     const sequence: string[] = []
     const routes = routesWithSocket()
     routes.push(
       { method: 'POST', path: '/web/api/devices/partitions/103238342-1/armAway', reply: () => {
         sequence.push('POST')
-        throw new DOMException('timeout', 'TimeoutError')
+        throw error
       } },
       { method: 'GET', path: '/web/api/devices/partitions/103238342-1', reply: () => {
         sequence.push('refresh')
@@ -134,6 +137,39 @@ describe('alarmDotComPlatform', () => {
     expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(hap.Characteristic.SecuritySystemTargetState.STAY_ARM)
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
     expect(sequence).toEqual(['POST', 'refresh'])
+    platform.shutdown()
+  })
+
+  it('preserves newer websocket state per device during a full reconcile', async () => {
+    const routes = routesWithSocket()
+    const route = routes.find(route => route.path === '/web/api/devices/partitions')!
+    const { platform, registered } = await boot({}, routes)
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    route.reply = () => {
+      started.resolve()
+      return refresh.promise
+    }
+    const reconcile = platform.reconcile()
+    await started.promise
+    const panelAccessory = registered.find(a => a.displayName === 'Home')!
+    const doorAccessory = registered.find(a => a.displayName === 'Front Door')!
+    for (const [accessory, eventType] of [[panelAccessory, 1], [doorAccessory, 15]] as const) {
+      const [unitId, deviceId] = String(accessory.context.id).split('-').map(Number)
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
+    }
+    const service = panelAccessory.getService(hap.Service.SecuritySystem)!
+    const door = doorAccessory.getService(hap.Service.ContactSensor)!
+    refresh.resolve({ json: fixture('partitions.json') })
+    await reconcile
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
+
+    await platform.reconcile()
+    expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).not.toBe(hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
     platform.shutdown()
   })
 

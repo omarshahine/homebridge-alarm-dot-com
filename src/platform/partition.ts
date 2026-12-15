@@ -6,6 +6,7 @@ import type { AccessoryContext, AccessoryLike } from './accessory-types.js'
 import type { ArmingModeConfig } from './config.js'
 
 import { describeError } from '../api/client.js'
+import { UnconfirmedCommandError } from '../api/errors.js'
 import { PLUGIN_VERSION } from '../settings.js'
 import { HAP_SECURITY, partitionCurrentState, partitionTargetState, targetToArmMode, validTargetStates } from './mapping.js'
 
@@ -27,6 +28,7 @@ export class PartitionAccessory {
   private fallbackTarget?: number
   private commandQueue = Promise.resolve()
   private commandSequence = 0
+  private eventRevision = 0
 
   constructor(private readonly deps: PartitionDeps, private readonly accessory: AccessoryLike, partition: Partition) {
     this.id = partition.id
@@ -55,6 +57,10 @@ export class PartitionAccessory {
 
   get partition(): Partition {
     return this.current
+  }
+
+  get liveRevision(): number {
+    return this.eventRevision
   }
 
   update(partition: Partition): void {
@@ -86,6 +92,9 @@ export class PartitionAccessory {
   }
 
   applyEvent(event: DeviceEvent): void {
+    if (event.partitionState !== undefined || event.alarm === 'triggered' || event.alarm === 'cancelled') {
+      this.eventRevision++
+    }
     if (event.partitionState !== undefined) {
       this.update({ ...this.current, state: event.partitionState, desiredState: event.partitionState, hasActiveAlarm: false })
       return
@@ -145,15 +154,20 @@ export class PartitionAccessory {
           }
         } catch (error) {
           const action = mode === 'disarm' ? 'disarm' : `arm (${mode})`
-          if (error instanceof Error && error.name === 'TimeoutError') {
+          if (error instanceof UnconfirmedCommandError || (error instanceof Error && error.name === 'TimeoutError')) {
             log.warn(`Unconfirmed ${action} "${this.current.name}": ${describeError(error)}; refreshing panel state without resending`)
             if (sequence === this.commandSequence) {
               this.pendingTarget = undefined
               this.setFault(true)
             }
+            const revision = this.liveRevision
             void client.getPartition(this.current.id)
-              .then(partition => this.update(partition))
-              .catch(error => log.warn(`Could not refresh "${this.current.name}" after command timeout: ${describeError(error)}`))
+              .then((partition) => {
+                if (revision === this.liveRevision) {
+                  this.update(partition)
+                }
+              })
+              .catch(error => log.warn(`Could not refresh "${this.current.name}" after unconfirmed command: ${describeError(error)}`))
             return
           }
           log.error(`Failed to ${action} "${this.current.name}": ${describeError(error)}`)
