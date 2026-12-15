@@ -324,10 +324,13 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         return
       }
       try {
-        const revision = handler.liveRevision
+        let revision: number | undefined
+        const onReadStart = () => {
+          revision = handler.liveRevision
+        }
         const device = handler instanceof PartitionAccessory
-          ? await this.client.getPartition(handler.id)
-          : await this.client.getSensor(handler.id, handler.sensorKind)
+          ? await this.client.getPartition(handler.id, onReadStart)
+          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
           handler.update(device as never, revision)
         }

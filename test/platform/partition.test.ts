@@ -25,7 +25,14 @@ function partition(overrides: Partial<Partition> = {}): Partition {
 }
 
 function build(overrides: Partial<Partition> = {}) {
-  const client = { arm: vi.fn(async () => {}), disarm: vi.fn(async () => {}), getPartition: vi.fn(async () => partition(overrides)) }
+  const client = {
+    arm: vi.fn(async () => {}),
+    disarm: vi.fn(async () => {}),
+    getPartition: vi.fn(async (_id: string, onReadStart?: () => void) => {
+      onReadStart?.()
+      return partition(overrides)
+    }),
+  }
   const accessory = makeAccessory('Home', '1-1')
   const handler = new PartitionAccessory({ hap, log: silentLogger, client, armingModes: DEFAULT_ARMING_MODES }, accessory, partition(overrides))
   const service = accessory.getService(hap.Service.SecuritySystem)!
@@ -328,12 +335,15 @@ describe('partitionAccessory', () => {
   it('leaves a timeout unconfirmed and sets both states from the immediate refresh', async () => {
     const { client, service } = build()
     const refresh = Promise.withResolvers<Partition>()
-    client.getPartition.mockReturnValueOnce(refresh.promise)
+    client.getPartition.mockImplementationOnce(async (_id, onReadStart) => {
+      onReadStart?.()
+      return refresh.promise
+    })
     client.arm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
     await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(HAP_SECURITY.AWAY_ARM)
     await vi.advanceTimersByTimeAsync(0)
     expect(client.arm).toHaveBeenCalledTimes(1)
-    expect(client.getPartition).toHaveBeenCalledWith('1-1')
+    expect(client.getPartition).toHaveBeenCalledWith('1-1', expect.any(Function))
     expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
     expect(value(service, hap.Characteristic.SecuritySystemTargetState)).toBe(HAP_SECURITY.AWAY_ARM)
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(HAP_SECURITY.DISARMED)
@@ -346,7 +356,10 @@ describe('partitionAccessory', () => {
   it('preserves an alarm event received during a timeout refresh', async () => {
     const { client, handler, service } = build()
     const refresh = Promise.withResolvers<Partition>()
-    client.getPartition.mockReturnValueOnce(refresh.promise)
+    client.getPartition.mockImplementationOnce(async (_id, onReadStart) => {
+      onReadStart?.()
+      return refresh.promise
+    })
     client.disarm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
     await handler.setTargetState(HAP_SECURITY.DISARMED)
     await vi.advanceTimersByTimeAsync(0)
@@ -374,7 +387,10 @@ describe('partitionAccessory', () => {
   it('never clears an active alarm on a disarm timeout', async () => {
     const { client, service } = build({ state: PartitionState.Disarmed, hasActiveAlarm: true })
     const refresh = Promise.withResolvers<Partition>()
-    client.getPartition.mockReturnValueOnce(refresh.promise)
+    client.getPartition.mockImplementationOnce(async (_id, onReadStart) => {
+      onReadStart?.()
+      return refresh.promise
+    })
     client.disarm.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'))
     await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(HAP_SECURITY.DISARMED)
     await vi.advanceTimersByTimeAsync(0)

@@ -166,8 +166,10 @@ export class PartitionAccessory {
               this.pendingTarget = undefined
               this.setFault(true)
             }
-            const revision = this.liveRevision
-            void client.getPartition(this.current.id)
+            let revision: number | undefined
+            void client.getPartition(this.current.id, () => {
+              revision = this.liveRevision
+            })
               .then(partition => this.update(partition, revision))
               .catch(error => log.warn(`Could not refresh "${this.current.name}" after unconfirmed command: ${describeError(error)}`))
             return

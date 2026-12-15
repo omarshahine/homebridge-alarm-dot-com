@@ -119,6 +119,55 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
+  it.each(['scheduled sensor', 'unconfirmed command'] as const)('accepts the retried %s refresh after a live event during reauthentication', async (refreshKind) => {
+    const routes = routesWithSocket()
+    const { platform, registered } = await boot({}, routes)
+    const sensor = refreshKind === 'scheduled sensor'
+    const accessory = registered.find(a => a.displayName === (sensor ? 'Front Door' : 'Home'))!
+    const id = String(accessory.context.id)
+    const path = `/web/api/devices/${sensor ? 'sensors' : 'partitions'}/${id}`
+    const fixtureName = sensor ? 'sensors.json' : 'partitions.json'
+    const resource = fixture<{ data: unknown[] }>(fixtureName).data[0]
+    let attempts = 0
+    const read = { method: 'GET' as const, path, reply: () => ++attempts === 1 ? { status: 401 } : { json: { data: resource } } }
+    routes.unshift(read)
+
+    const login = routes.find(route => route.path === '/login')!
+    const original = login.reply
+    const loginStarted = Promise.withResolvers<void>()
+    const resumeLogin = Promise.withResolvers<void>()
+    login.reply = async (request) => {
+      loginStarted.resolve()
+      await resumeLogin.promise
+      return typeof original === 'function' ? original(request) : original
+    }
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const [unitId, deviceId] = id.split('-').map(Number)
+    const send = (eventType: number) => socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: eventType, EventValue: 0 })
+    const characteristic = sensor ? hap.Characteristic.ContactSensorState : hap.Characteristic.SecuritySystemCurrentState
+    const service = accessory.getService(sensor ? hap.Service.ContactSensor : hap.Service.SecuritySystem)!
+    if (sensor) {
+      send(100)
+    } else {
+      routes.push({ method: 'POST', path: `${path}/armAway`, reply: () => {
+        throw new TypeError('fetch failed')
+      } })
+      await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(hap.Characteristic.SecuritySystemTargetState.AWAY_ARM)
+    }
+    await vi.advanceTimersByTimeAsync(2_500)
+    await loginStarted.promise
+    expect(attempts).toBe(1)
+
+    send(sensor ? 15 : 1)
+    expect(value(service, characteristic)).toBe(sensor ? 1 : hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    resumeLogin.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(attempts).toBe(2)
+    expect(value(service, characteristic)).toBe(sensor ? 0 : hap.Characteristic.SecuritySystemCurrentState.DISARMED)
+    platform.shutdown()
+  })
+
   it('reconciles after a long websocket outage but not after a routine idle-drop reconnect', async () => {
     const { platform, calls } = await boot()
     const systemCalls = () => calls.filter(c => c.url.pathname === '/web/api/systems/systems/13276704').length

@@ -300,17 +300,24 @@ export class AlarmDotComClient extends EventEmitter {
     }
   }
 
-  async getPartition(id: string): Promise<Partition> {
-    const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/partitions/${id}`))
+  async getPartition(id: string, onReadStart?: () => void): Promise<Partition> {
+    const res = await this.readDevices(`partitions/${id}`, onReadStart)
     const [resource] = resourcesOf(res.body)
     return parsePartition(resource)
   }
 
-  async getSensor(id: string, kind: SensorKind): Promise<Sensor> {
+  async getSensor(id: string, kind: SensorKind, onReadStart?: () => void): Promise<Sensor> {
     const collection = kind === 'water' ? 'waterSensors' : 'sensors'
-    const res = await this.withSession(() => this.http.request(`${DEVICES_PATH}/${collection}/${id}`))
+    const res = await this.readDevices(`${collection}/${id}`, onReadStart)
     const [resource] = resourcesOf(res.body)
     return parseSensor(resource, kind)
+  }
+
+  private readDevices(path: string, onReadStart?: () => void) {
+    return this.withSession(() => {
+      onReadStart?.()
+      return this.http.request(`${DEVICES_PATH}/${path}`)
+    })
   }
 
   private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<JsonApiResource[]> {
@@ -319,10 +326,7 @@ export class AlarmDotComClient extends EventEmitter {
       const chunk = ids.slice(i, i + BATCH_SIZE)
       const query = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join('&')
       try {
-        const res = await this.withSession(() => {
-          onReadStart?.(chunk)
-          return this.http.request(`${DEVICES_PATH}/${collection}?${query}`)
-        })
+        const res = await this.readDevices(`${collection}?${query}`, () => onReadStart?.(chunk))
         resources.push(...resourcesOf(res.body))
       } catch (error) {
         if (error instanceof NotAuthorizedError) {
