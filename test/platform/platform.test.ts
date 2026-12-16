@@ -119,6 +119,47 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
+  it('discards a single-device refresh that completes after its handler was replaced', async () => {
+    const routes = routesWithSocket()
+    const { platform, log } = await boot({}, routes)
+    const sensors = fixture<{ data: Array<{ id: string }> }>('sensors.json')
+    const sensor = sensors.data[0]
+    const retired = platform.handlers.get(sensor.id)!
+    const updateRetired = vi.spyOn(retired, 'update')
+    const listRoute = routes.find(route => route.path === '/web/api/devices/sensors')!
+    const deviceRoute = routes.find(route => route.path === `/web/api/devices/sensors/${sensor.id}`)!
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    deviceRoute.reply = () => {
+      started.resolve()
+      return refresh.promise
+    }
+
+    const socket = FakeSocket.instances[0]
+    socket.serverOpen()
+    const [unitId, deviceId] = sensor.id.split('-').map(Number)
+    socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: 100, EventValue: 0 })
+    await vi.advanceTimersByTimeAsync(2_500)
+    await started.promise
+
+    listRoute.reply = { json: { data: sensors.data.slice(1) } }
+    await platform.reconcile()
+    expect(platform.handlers.has(sensor.id)).toBe(false)
+    listRoute.reply = { json: sensors }
+    await platform.reconcile()
+    const replacement = platform.handlers.get(sensor.id)!
+    expect(replacement).toBeDefined()
+    expect(replacement).not.toBe(retired)
+    const updateReplacement = vi.spyOn(replacement, 'update')
+
+    refresh.resolve({ json: { data: sensor } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(log.warn).not.toHaveBeenCalledWith(expect.stringContaining('Could not refresh'))
+    expect(updateRetired).not.toHaveBeenCalled()
+    expect(updateReplacement).not.toHaveBeenCalled()
+    platform.shutdown()
+  })
+
   it.each(['scheduled sensor', 'unconfirmed command'] as const)('accepts the retried %s refresh after a live event during reauthentication', async (refreshKind) => {
     const routes = routesWithSocket()
     const { platform, registered } = await boot({}, routes)
@@ -295,6 +336,35 @@ describe('alarmDotComPlatform', () => {
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
     platform.shutdown()
+  })
+
+  it('skips accessory updates and unregistering when a snapshot completes after shutdown', async () => {
+    const routes = routesWithSocket()
+    const { platform, api, emitter, log } = await boot({}, routes)
+    const sensors = fixture<{ data: Array<{ id: string }> }>('sensors.json')
+    const [retained, removed] = sensors.data
+    const retainedHandler = platform.handlers.get(retained.id)!
+    const updateRetained = vi.spyOn(retainedHandler, 'update')
+    expect(platform.handlers.has(removed.id)).toBe(true)
+
+    const listRoute = routes.find(route => route.path === '/web/api/devices/sensors')!
+    const refresh = Promise.withResolvers<{ json: unknown }>()
+    const started = Promise.withResolvers<void>()
+    listRoute.reply = () => {
+      started.resolve()
+      return refresh.promise
+    }
+    const reconcile = platform.reconcile()
+    await started.promise
+
+    emitter.emit('shutdown')
+    refresh.resolve({ json: { data: [retained] } })
+    await reconcile
+
+    expect(log.error).not.toHaveBeenCalled()
+    expect(updateRetained).not.toHaveBeenCalled()
+    expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
+    expect(platform.handlers.has(removed.id)).toBe(true)
   })
 
   it('logs a remedy and stops on invalid credentials', async () => {
