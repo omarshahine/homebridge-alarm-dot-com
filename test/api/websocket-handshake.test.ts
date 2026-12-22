@@ -136,7 +136,9 @@ describe('websocket handshake diagnostics', () => {
     ['reset', 'ECONNRESET'],
     ['tls', 'ERR_SSL_WRONG_VERSION_NUMBER'],
   ])('reports an allowlisted code for a %s failure', async (failure, code) => {
+    let received = 0
     const server = await listen((socket) => {
+      received++
       if (failure === 'reset') {
         socket.resetAndDestroy()
       } else {
@@ -147,11 +149,13 @@ describe('websocket handshake diagnostics', () => {
       await server.close()
     }
     const url = failure === 'tls' ? server.url.replace('ws:', 'wss:') : server.url
-    const { stream, warn } = makeStream(url)
+    const { stream, warn, getUrl } = makeStream(url)
     const fallback = once(stream, 'fallback')
     stream.start()
     await fallback
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(`${code} x1`))
+    expect(getUrl).toHaveBeenCalledOnce()
+    expect(received).toBe(failure === 'refused' ? 0 : 1)
   })
 
   it('attributes a real connect timeout when the loopback peer never answers the TLS handshake', async () => {

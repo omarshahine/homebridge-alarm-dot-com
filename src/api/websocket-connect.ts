@@ -9,7 +9,35 @@ import { errors } from 'undici'
 
 const TCP_ATTEMPT_MS = 800
 const TCP_ATTEMPTS = 3
+const FINAL_TCP_ATTEMPT_MS = 1200
+const DNS_TIMEOUT_MS = 2000
 const TLS_TIMEOUT_MS = 10_000
+
+function lookupWithDeadline(hostname: string, signal: AbortSignal, lookupAll: (hostname: string) => Promise<LookupAddress[]>): Promise<LookupAddress[]> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(Object.assign(new Error('Websocket DNS lookup timed out'), { code: 'EAI_AGAIN' }))
+    }, DNS_TIMEOUT_MS)
+    timer.unref()
+
+    function cleanup() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
+    }
+
+    function abort() {
+      cleanup()
+      reject(signal.reason)
+    }
+
+    signal.addEventListener('abort', abort, { once: true })
+    void Promise.resolve().then(() => {
+      signal.throwIfAborted()
+      return lookupAll(hostname)
+    }).finally(cleanup).then(resolve, reject)
+  })
+}
 
 function waitForConnection(socket: Socket, event: 'connect' | 'secureConnect', timeoutMs: number, signal: AbortSignal): Promise<Socket> {
   return new Promise((resolve, reject) => {
@@ -52,25 +80,32 @@ export async function connectTcp(
   port: number,
   signal: AbortSignal,
   attemptIndex = 0,
-  resolve: (hostname: string) => Promise<LookupAddress[]> = hostname => lookup(hostname, { all: true }),
+  lookupAll: (hostname: string) => Promise<LookupAddress[]> = hostname => lookup(hostname, { all: true }),
   dial: (options: { host: string, port: number }) => Socket = createConnection,
 ): Promise<Socket> {
   signal.throwIfAborted()
-  const addresses = isIP(hostname) ? [hostname] : [...new Set((await resolve(hostname)).map(entry => entry.address))]
+  const addresses = isIP(hostname) ? [hostname] : [...new Set((await lookupWithDeadline(hostname, signal, lookupAll)).map(entry => entry.address))]
   if (!addresses.length) {
     throw Object.assign(new Error('No addresses for websocket host'), { code: 'ENOTFOUND' })
   }
 
-  // A silent SYN gets a short deadline. Visit other addresses first, then
-  // redial if DNS returned fewer addresses than the attempt limit.
-  const addressOffset = (attemptIndex * TCP_ATTEMPTS) % addresses.length
+  const addressOffset = attemptIndex % addresses.length
+  const candidates = [...addresses.slice(addressOffset), ...addresses.slice(0, addressOffset)]
   for (let attempt = 1; ; attempt++) {
     signal.throwIfAborted()
-    const host = addresses[(addressOffset + attempt - 1) % addresses.length]
+    const host = candidates.shift()!
+    const finalAttempt = attempt === TCP_ATTEMPTS
+    // Give the last dial time for a SYN retransmission while bounding the
+    // full dial sequence. Revisit silent addresses only after untried ones.
+    const timeout = finalAttempt ? FINAL_TCP_ATTEMPT_MS : TCP_ATTEMPT_MS
     try {
-      return await waitForConnection(dial({ host, port }), 'connect', TCP_ATTEMPT_MS, signal)
+      return await waitForConnection(dial({ host, port }), 'connect', timeout, signal)
     } catch (error) {
-      if (!(error instanceof errors.ConnectTimeoutError) || attempt === TCP_ATTEMPTS) {
+      signal.throwIfAborted()
+      if (error instanceof errors.ConnectTimeoutError) {
+        candidates.push(host)
+      }
+      if (finalAttempt || !candidates.length) {
         throw error
       }
     }

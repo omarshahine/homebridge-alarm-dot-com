@@ -240,6 +240,29 @@ describe('eventStream', () => {
     s.stop()
   })
 
+  it('counts a throwing websocket constructor as a safe failed attempt and then retries', async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    let constructions = 0
+    class ThrowingSocket extends FakeSocket {
+      constructor(url: string) {
+        super(url)
+        if (++constructions === 1) {
+          throw Object.assign(new Error('sample-token'), { code: 'ECONNRESET' })
+        }
+      }
+    }
+    const { s, getUrl } = stream(undefined, { logger, WebSocketImpl: ThrowingSocket, maxFailuresBeforeFallback: 1 })
+    s.start()
+    await flush()
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('socket setup failed (ECONNRESET) x1'))
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('sample-token')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(getUrl).toHaveBeenCalledTimes(2)
+    FakeSocket.instances[1].serverOpen()
+    expect(s.connected).toBe(true)
+    s.stop()
+  })
+
   it('reports a token request failure without reusing socket diagnostics or logging the request error', async () => {
     const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() }
     const getUrl = vi.fn(async () => 'ws://example.test/?auth=sample-token')
