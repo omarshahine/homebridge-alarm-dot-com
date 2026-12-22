@@ -6,6 +6,7 @@ import {
   NotAuthorizedError,
   OtpRequiredError,
   RateLimitedError,
+  safeRequestErrorDetail,
   SessionExpiredError,
   ValidationError,
 } from '../../src/api/errors.js'
@@ -33,5 +34,14 @@ describe('errorFromResponse', () => {
     expect(err.message).not.toContain('[object Object]')
     expect(err.status).toBe(500)
     expect(err.url).toBe('https://www.alarm.com/web/api/x')
+  })
+})
+
+describe('safeRequestErrorDetail', () => {
+  it('uses validated HTTP status or a known error class without exposing its message', () => {
+    const message = 'Rejected for sample-account at https://example.test/?auth=sample-token'
+    expect(safeRequestErrorDetail(new SessionExpiredError(message, { status: 403 }))).toBe('HTTP 403')
+    expect(safeRequestErrorDetail(new SessionExpiredError(message))).toBe('SessionExpiredError')
+    expect(safeRequestErrorDetail(new TypeError(message, { cause: { code: 'sample-token' } }))).toBeUndefined()
   })
 })

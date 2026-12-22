@@ -2,8 +2,9 @@ import type { DeviceEvent, Logger } from './types.js'
 
 import { EventEmitter } from 'node:events'
 
-import { SessionExpiredError } from './errors.js'
+import { safeRequestErrorDetail, SessionExpiredError } from './errors.js'
 import { PartitionState, SensorState, silentLogger } from './types.js'
+import { observeWebSocketHandshake } from './websocket-diagnostics.js'
 
 export interface WebSocketLike {
   readyState: number
@@ -55,18 +56,6 @@ const CLOSE_CATEGORIES = new Map([
   [1015, 'TLS failure'],
 ])
 
-// Arbitrary error messages and server close reasons can contain credentials
-// or account data. Only log exact matches for known, static runtime messages.
-const SAFE_ERROR_MESSAGES = new Set([
-  'Received network error or non-101 status code.',
-  'Received network error or non-200 status code.',
-  'Server did not set Upgrade header to "websocket".',
-  'Server did not set Connection header to "upgrade".',
-  'Incorrect hash received in Sec-WebSocket-Accept header.',
-  'Sec-WebSocket-Extensions header does not match.',
-  'Protocol was not set in the opening handshake.',
-])
-
 export const MIN_RECONNECT_MS = 5_000
 export const MAX_RECONNECT_MS = 300_000
 
@@ -106,12 +95,14 @@ export class EventStream extends EventEmitter {
   private readonly random: () => number
   private readonly maxFailures: number
   private socket?: WebSocketLike
+  private stopHandshakeDiagnostics?: () => void
   private timer?: NodeJS.Timeout
   private stopped = true
   private opened = false
   private everConnected = false
   private lastDisconnectAt?: number
   private failures = 0
+  private readonly failureKinds = new Map<string, number>()
   private fallbackAnnounced = false
   private reconnectImmediately = false
 
@@ -138,6 +129,8 @@ export class EventStream extends EventEmitter {
   stop(): void {
     this.stopped = true
     this.clearTimer()
+    this.stopHandshakeDiagnostics?.()
+    this.stopHandshakeDiagnostics = undefined
     this.socket?.close()
     this.socket = undefined
     this.opened = false
@@ -165,13 +158,13 @@ export class EventStream extends EventEmitter {
     try {
       url = await this.options.getUrl()
     } catch (error) {
-      this.failures++
-      let diagnostic = 'token request failed'
+      const detail = safeRequestErrorDetail(error)
+      const diagnostic = detail ? `token request failed (${detail})` : 'token request failed'
+      this.recordFailure(diagnostic)
       if (error instanceof SessionExpiredError) {
-        diagnostic = 'token request failed because the session expired'
         this.emit('authError', error)
       } else {
-        this.logger.warn('Alarm.com websocket token request failed')
+        this.logger.warn(`Alarm.com websocket ${diagnostic}`)
       }
       this.scheduleReconnect(diagnostic)
       return
@@ -180,13 +173,22 @@ export class EventStream extends EventEmitter {
       return
     }
     const Impl = this.options.WebSocketImpl ?? (globalThis.WebSocket as unknown as WebSocketConstructor)
-    const socket = new Impl(url)
+    this.stopHandshakeDiagnostics?.()
+    const handshake = observeWebSocketHandshake(() => new Impl(url))
+    this.stopHandshakeDiagnostics = handshake.stop
+    const { socket } = handshake
     this.socket = socket
     this.opened = false
 
     socket.addEventListener('open', () => {
+      handshake.stop()
+      if (this.socket !== socket || this.stopped) {
+        return
+      }
+      this.stopHandshakeDiagnostics = undefined
       this.opened = true
       this.failures = 0
+      this.failureKinds.clear()
       this.fallbackAnnounced = false
       const isReconnect = this.everConnected
       this.everConnected = true
@@ -208,21 +210,13 @@ export class EventStream extends EventEmitter {
         this.emit('event', parsed)
       }
     })
-    let errorMessage = 'unavailable'
-    socket.addEventListener('error', (event: { message?: string, error?: unknown }) => {
-      // Node may expose the message on ErrorEvent.error rather than ErrorEvent.message.
-      const message = event.message || (event.error instanceof Error ? event.error.message : '')
-      if (SAFE_ERROR_MESSAGES.has(message)) {
-        errorMessage = message
-      } else if (message && errorMessage === 'unavailable') {
-        errorMessage = 'unrecognized'
-      }
-    })
     socket.addEventListener('close', (event: { code?: number, reason?: string }) => {
+      handshake.stop()
       if (this.socket !== socket) {
         return
       }
       this.socket = undefined
+      this.stopHandshakeDiagnostics = undefined
       const wasOpen = this.opened
       this.opened = false
       if (wasOpen) {
@@ -231,14 +225,26 @@ export class EventStream extends EventEmitter {
       if (this.stopped) {
         return
       }
-      if (!wasOpen) {
-        this.failures++
-      }
       const code = event.code ?? 0
       const category = CLOSE_CATEGORIES.get(code) ?? 'unknown'
       const reason = event.reason ? 'with close reason present' : 'with no close reason'
       const loggedCode = Number.isInteger(event.code) ? event.code : 'unavailable'
-      const diagnostic = `close code ${loggedCode}, reason ${category} ${reason}, error message: ${errorMessage}`
+      const { status, retryAfter, errorCode } = handshake.details()
+      const http = !wasOpen && status !== undefined ? `HTTP ${status}` : undefined
+      const details = [`close code ${loggedCode}, reason ${category} ${reason}`]
+      if (http) {
+        details.push(http)
+      }
+      if (errorCode) {
+        details.push(errorCode)
+      }
+      if (http && retryAfter !== undefined) {
+        details.push(`Retry-After ${retryAfter}s`)
+      }
+      if (!wasOpen) {
+        this.recordFailure(errorCode ?? http ?? `close code ${loggedCode}`)
+      }
+      const diagnostic = details.join(', ')
       this.logger.debug(`Alarm.com websocket closed ${wasOpen ? 'after' : 'before'} opening (${diagnostic})`)
       this.emit('disconnected', code)
       if (this.reconnectImmediately) {
@@ -250,13 +256,21 @@ export class EventStream extends EventEmitter {
     })
   }
 
+  private recordFailure(kind: string): void {
+    this.failures++
+    if (!this.fallbackAnnounced) {
+      this.failureKinds.set(kind, (this.failureKinds.get(kind) ?? 0) + 1)
+    }
+  }
+
   private scheduleReconnect(diagnostic: string): void {
     if (this.stopped) {
       return
     }
     if (this.failures >= this.maxFailures && !this.fallbackAnnounced) {
       this.fallbackAnnounced = true
-      this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers (${diagnostic})`)
+      const summary = Array.from(this.failureKinds, ([kind, count]) => `${kind} x${count}`).join(', ')
+      this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers (${diagnostic}). Failure streak: ${summary}`)
       this.emit('fallback')
     }
     const exponent = Math.min(Math.max(this.failures - 1, 0), 6)

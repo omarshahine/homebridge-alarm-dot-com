@@ -103,3 +103,65 @@ export function errorFromResponse(status: number, url: string, body: unknown): A
       return new AlarmDotComError(message, context)
   }
 }
+
+const SAFE_NETWORK_CODES = new Set([
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'ERR_SSL_WRONG_VERSION_NUMBER',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+])
+
+export function safeHttpStatus(status: unknown): number | undefined {
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) {
+    return status
+  }
+}
+
+export function safeNetworkErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') {
+    return
+  }
+  const code = (error as { code?: unknown }).code
+  if (typeof code === 'string' && SAFE_NETWORK_CODES.has(code)) {
+    return code
+  }
+}
+
+export function safeRequestErrorDetail(error: unknown): string | undefined {
+  try {
+    if (error instanceof AlarmDotComError) {
+      const status = safeHttpStatus(error.status)
+      if (status !== undefined && status >= 300) {
+        return `HTTP ${status}`
+      }
+    }
+    const code = safeNetworkErrorCode(error) ?? (error instanceof Error ? safeNetworkErrorCode(error.cause) : undefined)
+    if (code) {
+      return code
+    }
+    if (error instanceof SessionExpiredError) {
+      return 'SessionExpiredError'
+    }
+    if (error instanceof UnexpectedResponseError) {
+      return 'UnexpectedResponseError'
+    }
+    if (error instanceof AlarmDotComError) {
+      return 'AlarmDotComError'
+    }
+  } catch {}
+}
