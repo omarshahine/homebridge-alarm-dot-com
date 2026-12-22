@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- Live update fallback logs summarize connection failures, and token request warnings identify sign-in problems and timeouts without exposing account details.
+
 ## [0.1.2] - 2026-09-01
 
 ### Fixed

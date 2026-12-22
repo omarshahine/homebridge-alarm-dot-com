@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  AccountLockedError,
   AlarmDotComError,
   errorFromResponse,
+  InvalidCredentialsError,
+  InvalidOtpError,
+  MfaSetupRequiredError,
   NotAuthorizedError,
   OtpRequiredError,
   RateLimitedError,
   safeRequestErrorDetail,
   SessionExpiredError,
+  UnexpectedResponseError,
   ValidationError,
 } from '../../src/api/errors.js'
 
@@ -38,10 +43,46 @@ describe('errorFromResponse', () => {
 })
 
 describe('safeRequestErrorDetail', () => {
-  it('uses validated HTTP status or a known error class without exposing its message', () => {
-    const message = 'Rejected for sample-account at https://example.test/?auth=sample-token'
-    expect(safeRequestErrorDetail(new SessionExpiredError(message, { status: 403 }))).toBe('HTTP 403')
-    expect(safeRequestErrorDetail(new SessionExpiredError(message))).toBe('SessionExpiredError')
-    expect(safeRequestErrorDetail(new TypeError(message, { cause: { code: 'sample-token' } }))).toBeUndefined()
+  const message = 'Rejected for sample-account at https://example.test/?auth=sample-token'
+
+  it.each([
+    [new InvalidCredentialsError(message, { status: 302 }), 'InvalidCredentialsError (HTTP 302)'],
+    [new AccountLockedError(message, { status: 302 }), 'AccountLockedError (HTTP 302)'],
+    [new MfaSetupRequiredError(message), 'MfaSetupRequiredError'],
+    [new OtpRequiredError(message), 'OtpRequiredError'],
+    [new RateLimitedError(message, { status: 200 }), 'RateLimitedError'],
+    [new NotAuthorizedError(message, { status: 423 }), 'NotAuthorizedError (HTTP 423)'],
+    [new ValidationError(message, { status: 200 }), 'ValidationError'],
+    [new InvalidOtpError(message), 'InvalidOtpError'],
+    [new SessionExpiredError(message, { status: 403 }), 'SessionExpiredError (HTTP 403)'],
+    [new SessionExpiredError(message), 'SessionExpiredError'],
+    [new UnexpectedResponseError(message), 'UnexpectedResponseError'],
+    [new AlarmDotComError(message, { status: 503 }), 'HTTP 503'],
+  ])('formats the typed request failure %#', (error, detail) => {
+    expect(safeRequestErrorDetail(error)).toBe(detail)
+  })
+
+  it('recognizes the timeout reason from the request abort signal', async () => {
+    const signal = AbortSignal.timeout(0)
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    expect(safeRequestErrorDetail(signal.reason)).toBe('TimeoutError')
+    expect(safeRequestErrorDetail(new TypeError(message, { cause: signal.reason }))).toBe('TimeoutError')
+  })
+
+  it('recognizes aborts and prefers a more specific nested cause', () => {
+    const abort = new DOMException(message, 'AbortError')
+    const timeout = new DOMException(message, 'TimeoutError')
+    expect(safeRequestErrorDetail(abort)).toBe('AbortError')
+    expect(safeRequestErrorDetail(new Error(message, { cause: abort }))).toBe('AbortError')
+    expect(safeRequestErrorDetail(new Error(message, {
+      cause: Object.assign(abort, { cause: new Error(message, { cause: timeout }) }),
+    }))).toBe('TimeoutError')
+  })
+
+  it('ignores unknown reasons and stops at cyclic causes', () => {
+    const unknown = new TypeError(message, { cause: { code: 'sample-token' } })
+    expect(safeRequestErrorDetail(unknown)).toBeUndefined()
+    unknown.cause = unknown
+    expect(safeRequestErrorDetail(unknown)).toBeUndefined()
   })
 })

@@ -142,26 +142,47 @@ export function safeNetworkErrorCode(error: unknown): string | undefined {
   }
 }
 
+const REQUEST_ERROR_LABELS = new Map([
+  [InvalidCredentialsError.prototype, 'InvalidCredentialsError'],
+  [AccountLockedError.prototype, 'AccountLockedError'],
+  [MfaSetupRequiredError.prototype, 'MfaSetupRequiredError'],
+  [InvalidOtpError.prototype, 'InvalidOtpError'],
+  [OtpRequiredError.prototype, 'OtpRequiredError'],
+  [SessionExpiredError.prototype, 'SessionExpiredError'],
+  [NotAuthorizedError.prototype, 'NotAuthorizedError'],
+  [RateLimitedError.prototype, 'RateLimitedError'],
+  [ValidationError.prototype, 'ValidationError'],
+  [UnexpectedResponseError.prototype, 'UnexpectedResponseError'],
+])
+
 export function safeRequestErrorDetail(error: unknown): string | undefined {
+  const visited = new Set<object>()
+  let aborted = false
   try {
-    if (error instanceof AlarmDotComError) {
-      const status = safeHttpStatus(error.status)
-      if (status !== undefined && status >= 300) {
-        return `HTTP ${status}`
+    while (error && typeof error === 'object' && !visited.has(error)) {
+      visited.add(error)
+      if (error instanceof AlarmDotComError) {
+        const label = REQUEST_ERROR_LABELS.get(Object.getPrototypeOf(error))
+        const status = safeHttpStatus(error.status)
+        const http = status !== undefined && status >= 300 ? `HTTP ${status}` : undefined
+        if (label && http) {
+          return `${label} (${http})`
+        }
+        return label ?? http ?? 'AlarmDotComError'
       }
-    }
-    const code = safeNetworkErrorCode(error) ?? (error instanceof Error ? safeNetworkErrorCode(error.cause) : undefined)
-    if (code) {
-      return code
-    }
-    if (error instanceof SessionExpiredError) {
-      return 'SessionExpiredError'
-    }
-    if (error instanceof UnexpectedResponseError) {
-      return 'UnexpectedResponseError'
-    }
-    if (error instanceof AlarmDotComError) {
-      return 'AlarmDotComError'
+      if (error instanceof Error) {
+        if (error.name === 'TimeoutError') {
+          return 'TimeoutError'
+        }
+        aborted ||= error.name === 'AbortError'
+      }
+      const code = safeNetworkErrorCode(error)
+      if (code) {
+        return code
+      }
+      // AbortError can wrap a more specific timeout or network failure.
+      error = (error as { cause?: unknown }).cause
     }
   } catch {}
+  return aborted ? 'AbortError' : undefined
 }
