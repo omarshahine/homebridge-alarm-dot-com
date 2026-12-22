@@ -10,7 +10,7 @@ import { hostname } from 'node:os'
 
 import { AuthStore } from '../api/auth-store.js'
 import { AlarmDotComClient, describeError } from '../api/client.js'
-import { AccountLockedError, InvalidCredentialsError, MfaSetupRequiredError, OtpRequiredError } from '../api/errors.js'
+import { AccountLockedError, InvalidCredentialsError, MfaSetupRequiredError, OtpRequiredError, safeRequestErrorDetail } from '../api/errors.js'
 import { EventStream } from '../api/websocket.js'
 import { PLATFORM_NAME, PLUGIN_NAME, USER_AGENT } from '../settings.js'
 import { parseConfig } from './config.js'
@@ -134,7 +134,10 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         }
       })
       this.stream.on('fallback', () => this.startPolling())
-      this.stream.on('authError', (error: unknown) => this.log.warn(`Live updates could not authenticate: ${describeError(error)}`))
+      this.stream.on('authError', (error: unknown) => {
+        const detail = safeRequestErrorDetail(error)
+        this.log.warn(`Live updates could not authenticate because the session expired${detail ? ` (${detail})` : ''}`)
+      })
       this.stream.start()
 
       this.reconcileTimer = setInterval(() => {
