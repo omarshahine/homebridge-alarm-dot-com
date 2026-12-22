@@ -21,6 +21,7 @@ export interface EventStreamOptions {
   WebSocketImpl?: WebSocketConstructor
   random?: () => number
   maxFailuresBeforeFallback?: number
+  pollIntervalMs?: number
 }
 
 const PARTITION_EVENTS: Record<number, PartitionState> = {
@@ -95,10 +96,12 @@ export class EventStream extends EventEmitter {
   private readonly logger: Logger
   private readonly random: () => number
   private readonly maxFailures: number
+  private readonly pollIntervalMs: number
   private socket?: WebSocketLike
   private attempt?: AbortController
   private disposeHandshake?: () => void
   private timer?: NodeJS.Timeout
+  private outageTimer?: NodeJS.Timeout
   private reconnectNotBefore = 0
   private attemptIndex = 0
   private stopped = true
@@ -116,6 +119,7 @@ export class EventStream extends EventEmitter {
     this.logger = options.logger ?? silentLogger
     this.random = options.random ?? Math.random
     this.maxFailures = options.maxFailuresBeforeFallback ?? 5
+    this.pollIntervalMs = options.pollIntervalMs ?? 60_000
   }
 
   get connected(): boolean {
@@ -127,12 +131,15 @@ export class EventStream extends EventEmitter {
       return
     }
     this.stopped = false
+    this.watchOutage()
     void this.connect()
   }
 
   stop(): void {
     this.stopped = true
     this.clearTimer()
+    this.clearOutageTimer()
+    this.fallbackAnnounced = false
     this.reconnectImmediately = false
     const socket = this.socket
     this.socket = undefined
@@ -163,7 +170,7 @@ export class EventStream extends EventEmitter {
       return
     }
     if (Date.now() < this.reconnectNotBefore) {
-      this.scheduleAt(this.reconnectNotBefore)
+      this.scheduleReconnect('waiting to retry the websocket upgrade', this.reconnectNotBefore)
       return
     }
     const attempt = new AbortController()
@@ -217,6 +224,7 @@ export class EventStream extends EventEmitter {
         return
       }
       this.opened = true
+      this.clearOutageTimer()
       this.failures = 0
       this.failureKinds.clear()
       this.fallbackAnnounced = false
@@ -260,6 +268,7 @@ export class EventStream extends EventEmitter {
       if (this.stopped) {
         return
       }
+      this.watchOutage()
       const code = event.code ?? 0
       const category = CLOSE_CATEGORIES.get(code) ?? 'unknown'
       const reason = event.reason ? 'with close reason present' : 'with no close reason'
@@ -280,8 +289,11 @@ export class EventStream extends EventEmitter {
         this.recordFailure(errorCode ?? http ?? `close code ${loggedCode}`)
       }
       const throttled = !wasOpen && (status === 403 || status === 429)
+      const backoff = this.reconnectDelay()
+      const delay = throttled ? Math.min(MAX_RECONNECT_MS, Math.max(backoff, (retryAfter ?? 0) * 1000)) : backoff
+      const deadline = Date.now() + delay
       if (throttled) {
-        this.reconnectNotBefore = Date.now() + Math.max(this.reconnectDelay(), (retryAfter ?? 0) * 1000)
+        this.reconnectNotBefore = deadline
       }
       const diagnostic = closeDetails.join(', ')
       this.logger.debug(`Alarm.com websocket closed ${wasOpen ? 'after' : 'before'} opening (${diagnostic})`)
@@ -292,7 +304,7 @@ export class EventStream extends EventEmitter {
         void this.connect()
         return
       }
-      this.scheduleReconnect(diagnostic)
+      this.scheduleReconnect(diagnostic, deadline, delay > backoff)
     })
   }
 
@@ -303,24 +315,50 @@ export class EventStream extends EventEmitter {
     }
   }
 
-  private scheduleReconnect(diagnostic: string): void {
+  private scheduleReconnect(diagnostic: string, deadline = Date.now() + this.reconnectDelay(), extendedHold = false): void {
     if (this.stopped) {
       return
     }
-    if (this.failures >= this.maxFailures && !this.fallbackAnnounced) {
-      this.fallbackAnnounced = true
-      const summary = Array.from(this.failureKinds, ([kind, count]) => `${kind} x${count}`).join(', ')
-      this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers (${diagnostic}). Failure streak: ${summary}`)
-      this.emit('fallback')
+    if (this.failures >= this.maxFailures || extendedHold || deadline - Date.now() > this.pollIntervalMs) {
+      this.announceFallback(diagnostic)
     }
-    const now = Date.now()
-    this.scheduleAt(this.reconnectNotBefore > now ? this.reconnectNotBefore : now + this.reconnectDelay())
+    if (!this.stopped) {
+      this.scheduleAt(deadline)
+    }
+  }
+
+  private watchOutage(): void {
+    if (this.outageTimer || this.fallbackAnnounced) {
+      return
+    }
+    this.outageTimer = setTimeout(() => {
+      this.announceFallback('websocket unavailable for a polling interval')
+    }, Math.min(this.pollIntervalMs, 2_147_483_647))
+    this.outageTimer.unref()
+  }
+
+  private announceFallback(diagnostic: string): void {
+    if (this.stopped || this.opened || this.fallbackAnnounced) {
+      return
+    }
+    this.fallbackAnnounced = true
+    this.clearOutageTimer()
+    const summary = Array.from(this.failureKinds, ([kind, count]) => `${kind} x${count}`).join(', ')
+    const failure = this.failures > 1 ? `failed ${this.failures} times in a row` : 'are unavailable'
+    const streak = summary ? ` Failure streak: ${summary}` : ''
+    this.logger.warn(`Alarm.com live updates ${failure}; falling back to polling until the connection recovers (${diagnostic}).${streak}`)
+    this.emit('fallback')
+  }
+
+  private clearOutageTimer(): void {
+    clearTimeout(this.outageTimer)
+    this.outageTimer = undefined
   }
 
   private reconnectDelay(): number {
     const exponent = Math.min(Math.max(this.failures - 1, 0), 6)
     const base = Math.min(MIN_RECONNECT_MS * 2 ** exponent, MAX_RECONNECT_MS)
-    return Math.round(base * (0.75 + this.random() * 0.5))
+    return Math.min(MAX_RECONNECT_MS, Math.round(base * (0.75 + this.random() * 0.5)))
   }
 
   private scheduleAt(deadline: number): void {

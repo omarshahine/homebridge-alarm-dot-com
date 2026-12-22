@@ -11,6 +11,7 @@ All notable changes to this project are documented here. Format follows [Keep a 
 ### Fixed
 
 - Live updates move on from unanswered TCP connections within a bounded reconnect attempt. WebSocket upgrade failures retain their diagnostic codes and respect server retry delays for HTTP 403 and 429 responses.
+- Polling starts during extended WebSocket retry delays or when live updates remain unavailable for a polling interval.
 
 ## [0.1.2] - 2026-09-01
 

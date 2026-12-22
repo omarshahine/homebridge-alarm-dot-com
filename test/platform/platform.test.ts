@@ -43,6 +43,19 @@ async function boot(config: Record<string, unknown> = {}, routes = routesWithSoc
 }
 
 describe('alarmDotComPlatform', () => {
+  it('polls immediately when an upgrade stalls and stops polling when it connects', async () => {
+    const { platform } = await boot({ pollIntervalSeconds: 30 })
+    const reconcile = vi.spyOn(platform, 'reconcile')
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(reconcile).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reconcile).toHaveBeenCalledOnce()
+    FakeSocket.instances[0].serverOpen()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(reconcile).toHaveBeenCalledOnce()
+    platform.shutdown()
+  })
+
   it('registers partition and supported sensors, skipping the key fob', async () => {
     const { platform, registered, log } = await boot()
     expect(registered.map(a => a.displayName).sort()).toEqual(['Front Door', 'Hall Smoke', 'Home', 'Laundry Leak', 'Living Room Motion'])
