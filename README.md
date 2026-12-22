@@ -9,7 +9,7 @@ Homebridge plugin for [Alarm.com](https://www.alarm.com) security systems with r
 
 ## Requirements
 
-- Homebridge 1.8 or 2.x on Node 22 or 24.
+- Homebridge 1.8 or 2.x on Node 22, 24, or 26.
 - An Alarm.com login with two-factor authentication enabled (authenticator app, SMS, or email). Alarm.com forces this for most dealers; the plugin tells you if your account still needs it.
 
 ## Install

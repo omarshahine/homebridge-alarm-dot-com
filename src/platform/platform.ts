@@ -120,6 +120,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       this.stream = new EventStream({
         getUrl: () => client.getWebSocketUrl(),
         logger: this.logger,
+        pollIntervalMs: config.pollIntervalSeconds * 1000,
         WebSocketImpl: this.deps.WebSocketImpl,
       })
       this.stream.on('event', (event: DeviceEvent) => this.handleEvent(event))
@@ -365,6 +366,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       void this.reconcile()
     }, this.config.pollIntervalSeconds * 1000)
     this.pollTimer.unref()
+    void this.reconcile()
   }
 
   private stopPolling(): void {
