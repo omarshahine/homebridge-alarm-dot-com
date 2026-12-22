@@ -1,10 +1,11 @@
 import type { DeviceEvent, Logger } from './types.js'
+import type { HandshakeDetails } from './websocket-transport.js'
 
 import { EventEmitter } from 'node:events'
 
 import { safeRequestErrorDetail, SessionExpiredError } from './errors.js'
 import { PartitionState, SensorState, silentLogger } from './types.js'
-import { observeWebSocketHandshake } from './websocket-diagnostics.js'
+import { createWebSocket } from './websocket-transport.js'
 
 export interface WebSocketLike {
   readyState: number
@@ -95,8 +96,11 @@ export class EventStream extends EventEmitter {
   private readonly random: () => number
   private readonly maxFailures: number
   private socket?: WebSocketLike
-  private stopHandshakeDiagnostics?: () => void
+  private attempt?: AbortController
+  private disposeHandshake?: () => void
   private timer?: NodeJS.Timeout
+  private reconnectNotBefore = 0
+  private attemptIndex = 0
   private stopped = true
   private opened = false
   private everConnected = false
@@ -129,16 +133,20 @@ export class EventStream extends EventEmitter {
   stop(): void {
     this.stopped = true
     this.clearTimer()
-    this.stopHandshakeDiagnostics?.()
-    this.stopHandshakeDiagnostics = undefined
-    this.socket?.close()
+    this.reconnectImmediately = false
+    const socket = this.socket
     this.socket = undefined
+    this.attempt?.abort()
+    this.attempt = undefined
+    this.disposeHandshake?.()
+    this.disposeHandshake = undefined
+    socket?.close()
     this.opened = false
   }
 
   /** Drop the current socket and reconnect right away with a fresh token. */
   reconnect(): void {
-    if (this.stopped) {
+    if (this.stopped || Date.now() < this.reconnectNotBefore) {
       return
     }
     this.clearTimer()
@@ -151,13 +159,23 @@ export class EventStream extends EventEmitter {
   }
 
   private async connect(): Promise<void> {
-    if (this.stopped) {
+    if (this.stopped || this.attempt) {
       return
     }
+    if (Date.now() < this.reconnectNotBefore) {
+      this.scheduleAt(this.reconnectNotBefore)
+      return
+    }
+    const attempt = new AbortController()
+    this.attempt = attempt
     let url: string
     try {
       url = await this.options.getUrl()
     } catch (error) {
+      if (attempt.signal.aborted) {
+        return
+      }
+      this.attempt = undefined
       const detail = safeRequestErrorDetail(error)
       const diagnostic = detail ? `token request failed (${detail})` : 'token request failed'
       this.recordFailure(diagnostic)
@@ -169,23 +187,35 @@ export class EventStream extends EventEmitter {
       this.scheduleReconnect(diagnostic)
       return
     }
-    if (this.stopped) {
+    if (attempt.signal.aborted) {
       return
     }
-    const Impl = this.options.WebSocketImpl ?? (globalThis.WebSocket as unknown as WebSocketConstructor)
-    this.stopHandshakeDiagnostics?.()
-    const handshake = observeWebSocketHandshake(() => new Impl(url))
-    this.stopHandshakeDiagnostics = handshake.stop
-    const { socket } = handshake
+    let socket: WebSocketLike
+    let details: HandshakeDetails = {}
+    try {
+      if (this.options.WebSocketImpl) {
+        socket = new this.options.WebSocketImpl(url)
+      } else {
+        const handshake = createWebSocket(url, attempt.signal, this.attemptIndex++)
+        socket = handshake.socket
+        details = handshake.details
+        this.disposeHandshake = handshake.dispose
+      }
+    } catch (error) {
+      this.attempt = undefined
+      const detail = safeRequestErrorDetail(error)
+      const diagnostic = detail ? `socket setup failed (${detail})` : 'socket setup failed'
+      this.recordFailure(diagnostic)
+      this.scheduleReconnect(diagnostic)
+      return
+    }
     this.socket = socket
     this.opened = false
 
     socket.addEventListener('open', () => {
-      handshake.stop()
       if (this.socket !== socket || this.stopped) {
         return
       }
-      this.stopHandshakeDiagnostics = undefined
       this.opened = true
       this.failures = 0
       this.failureKinds.clear()
@@ -205,18 +235,23 @@ export class EventStream extends EventEmitter {
       }
     })
     socket.addEventListener('message', (event: { data: unknown }) => {
+      if (this.socket !== socket || this.stopped) {
+        return
+      }
       const parsed = parseFrame(String(event.data))
       if (parsed) {
         this.emit('event', parsed)
       }
     })
     socket.addEventListener('close', (event: { code?: number, reason?: string }) => {
-      handshake.stop()
       if (this.socket !== socket) {
         return
       }
       this.socket = undefined
-      this.stopHandshakeDiagnostics = undefined
+      this.attempt = undefined
+      attempt.abort()
+      this.disposeHandshake?.()
+      this.disposeHandshake = undefined
       const wasOpen = this.opened
       this.opened = false
       if (wasOpen) {
@@ -229,26 +264,31 @@ export class EventStream extends EventEmitter {
       const category = CLOSE_CATEGORIES.get(code) ?? 'unknown'
       const reason = event.reason ? 'with close reason present' : 'with no close reason'
       const loggedCode = Number.isInteger(event.code) ? event.code : 'unavailable'
-      const { status, retryAfter, errorCode } = handshake.details()
+      const { status, retryAfter, errorCode } = details
       const http = !wasOpen && status !== undefined ? `HTTP ${status}` : undefined
-      const details = [`close code ${loggedCode}, reason ${category} ${reason}`]
+      const closeDetails = [`close code ${loggedCode}, reason ${category} ${reason}`]
       if (http) {
-        details.push(http)
+        closeDetails.push(http)
       }
-      if (errorCode) {
-        details.push(errorCode)
+      if (!wasOpen && errorCode) {
+        closeDetails.push(errorCode)
       }
       if (http && retryAfter !== undefined) {
-        details.push(`Retry-After ${retryAfter}s`)
+        closeDetails.push(`Retry-After ${retryAfter}s`)
       }
       if (!wasOpen) {
         this.recordFailure(errorCode ?? http ?? `close code ${loggedCode}`)
       }
-      const diagnostic = details.join(', ')
+      const throttled = !wasOpen && (status === 403 || status === 429)
+      if (throttled) {
+        this.reconnectNotBefore = Date.now() + Math.max(this.reconnectDelay(), (retryAfter ?? 0) * 1000)
+      }
+      const diagnostic = closeDetails.join(', ')
       this.logger.debug(`Alarm.com websocket closed ${wasOpen ? 'after' : 'before'} opening (${diagnostic})`)
       this.emit('disconnected', code)
-      if (this.reconnectImmediately) {
-        this.reconnectImmediately = false
+      const reconnectImmediately = this.reconnectImmediately
+      this.reconnectImmediately = false
+      if (reconnectImmediately && !throttled) {
         void this.connect()
         return
       }
@@ -273,13 +313,26 @@ export class EventStream extends EventEmitter {
       this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers (${diagnostic}). Failure streak: ${summary}`)
       this.emit('fallback')
     }
+    const now = Date.now()
+    this.scheduleAt(this.reconnectNotBefore > now ? this.reconnectNotBefore : now + this.reconnectDelay())
+  }
+
+  private reconnectDelay(): number {
     const exponent = Math.min(Math.max(this.failures - 1, 0), 6)
     const base = Math.min(MIN_RECONNECT_MS * 2 ** exponent, MAX_RECONNECT_MS)
-    const delay = Math.round(base * (0.75 + this.random() * 0.5))
+    return Math.round(base * (0.75 + this.random() * 0.5))
+  }
+
+  private scheduleAt(deadline: number): void {
     this.clearTimer()
     this.timer = setTimeout(() => {
-      void this.connect()
-    }, delay)
+      this.timer = undefined
+      if (Date.now() < deadline) {
+        this.scheduleAt(deadline)
+      } else {
+        void this.connect()
+      }
+    }, Math.min(Math.max(0, deadline - Date.now()), 2_147_483_647))
     this.timer.unref()
   }
 

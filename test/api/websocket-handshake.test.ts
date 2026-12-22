@@ -1,6 +1,7 @@
 import type { Server, Socket } from 'node:net'
 
-import { channel } from 'node:diagnostics_channel'
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 
@@ -12,12 +13,12 @@ const streams: EventStream[] = []
 const sockets = new Set<Socket>()
 const servers = new Set<Server>()
 
-async function listen(receive: (socket: Socket) => void) {
+async function listen(receive: (socket: Socket, request: Buffer) => void) {
   const server = createServer((socket) => {
     sockets.add(socket)
     socket.once('close', () => sockets.delete(socket))
     socket.on('error', () => {})
-    socket.once('data', () => receive(socket))
+    socket.once('data', request => receive(socket, request))
   })
   servers.add(server)
   server.once('close', () => servers.delete(server))
@@ -42,20 +43,22 @@ function closeServer(server: Server) {
 function makeStream(url: string, maxFailuresBeforeFallback = 1) {
   const warn = vi.fn()
   const debug = vi.fn()
+  const getUrl = vi.fn(async () => url)
   const stream = new EventStream({
-    getUrl: async () => url,
+    getUrl,
     maxFailuresBeforeFallback,
+    random: () => 0.5,
     logger: { warn, debug, info: vi.fn(), error: vi.fn() },
   })
   streams.push(stream)
-  return { stream, warn, debug }
+  return { stream, warn, debug, getUrl }
 }
 
 function respond(socket: Socket, status: number, retryAfter = '17') {
   socket.end(`HTTP/1.1 ${status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: ${retryAfter}\r\nX-Example: sample-account\r\n\r\n`)
 }
 
-describe('native WebSocket handshake diagnostics', () => {
+describe('websocket handshake diagnostics', () => {
   afterEach(async () => {
     for (const stream of streams.splice(0)) {
       stream.stop()
@@ -64,6 +67,25 @@ describe('native WebSocket handshake diagnostics', () => {
       socket.destroy()
     }
     await Promise.all(Array.from(servers, closeServer))
+  })
+
+  it('upgrades a loopback connection and delivers a websocket frame', async () => {
+    const server = await listen((socket, request) => {
+      const key = /^sec-websocket-key: (.+)\r$/im.exec(request.toString())?.[1]
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      const payload = Buffer.from('{"EventType":15,"UnitId":1,"DeviceId":2}')
+      socket.write(Buffer.concat([
+        Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`),
+        Buffer.from([0x81, payload.length]),
+        payload,
+      ]))
+    })
+    const { stream, warn } = makeStream(server.url)
+    const event = once(stream, 'event')
+    stream.start()
+    await expect(event).resolves.toEqual([expect.objectContaining({ deviceId: '1-2', eventType: 15 })])
+    expect(stream.connected).toBe(true)
+    expect(warn).not.toHaveBeenCalled()
   })
 
   it.each([403, 429, 503])('reports HTTP %i and a numeric Retry-After', async (status) => {
@@ -75,6 +97,38 @@ describe('native WebSocket handshake diagnostics', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${status} x1`))
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('Retry-After 17s'))
     expect(JSON.stringify(warn.mock.calls)).not.toMatch(/sample-token|sample-account|127\.0\.0\.1/)
+  })
+
+  it.each([403, 429])('respects Retry-After and exponential backoff after HTTP %i', async (status) => {
+    let requests = 0
+    let reply = '17'
+    const server = await listen((socket) => {
+      requests++
+      respond(socket, status, reply)
+    })
+    const { stream, getUrl } = makeStream(server.url)
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      const first = once(stream, 'disconnected')
+      stream.start()
+      await first
+      stream.reconnect()
+      await vi.advanceTimersByTimeAsync(16_999)
+      expect(getUrl).toHaveBeenCalledOnce()
+      expect(requests).toBe(1)
+
+      reply = '1'
+      const second = once(stream, 'disconnected')
+      await vi.advanceTimersByTimeAsync(1)
+      await second
+      stream.reconnect()
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(getUrl).toHaveBeenCalledTimes(2)
+      expect(requests).toBe(2)
+    } finally {
+      stream.stop()
+      vi.useRealTimers()
+    }
   })
 
   it.each([
@@ -100,6 +154,18 @@ describe('native WebSocket handshake diagnostics', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(`${code} x1`))
   })
 
+  it('attributes a real connect timeout when the loopback peer never answers the TLS handshake', async () => {
+    // The TCP connection is real. The peer accepts it and consumes ClientHello
+    // but sends no bytes, so the connector itself has to time out.
+    const server = await listen(() => {})
+    const { stream, warn } = makeStream(server.url.replace('ws:', 'wss:'))
+    const disconnected = once(stream, 'disconnected')
+    stream.start()
+    await expect(disconnected).resolves.toEqual([1006])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('UND_ERR_CONNECT_TIMEOUT x1'))
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/sample-token|127\.0\.0\.1/)
+  }, 15_000)
+
   it('summarizes the whole failure streak without reusing a previous attempt’s details', async () => {
     const actions = [
       (socket: Socket) => respond(socket, 429),
@@ -108,20 +174,26 @@ describe('native WebSocket handshake diagnostics', () => {
     ]
     const server = await listen(socket => actions.shift()!(socket))
     const { stream, warn } = makeStream(server.url, 3)
-    const first = once(stream, 'disconnected')
-    stream.start()
-    await first
-    const second = once(stream, 'disconnected')
-    stream.reconnect()
-    await second
-    const fallback = once(stream, 'fallback')
-    stream.reconnect()
-    await fallback
-    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('HTTP 429 x2, ECONNRESET x1'))
-    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Retry-After'))
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      const first = once(stream, 'disconnected')
+      stream.start()
+      await first
+      const second = once(stream, 'disconnected')
+      await vi.advanceTimersByTimeAsync(17_000)
+      await second
+      const fallback = once(stream, 'fallback')
+      await vi.advanceTimersByTimeAsync(17_000)
+      await fallback
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('HTTP 429 x2, ECONNRESET x1'))
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Retry-After'))
+    } finally {
+      stream.stop()
+      vi.useRealTimers()
+    }
   })
 
-  it('keeps concurrent identical URLs separate and unsubscribes after stopping a pending attempt', async () => {
+  it('keeps concurrent identical URLs separate and closes a pending upgrade on stop', async () => {
     const first = Promise.withResolvers<Socket>()
     const second = Promise.withResolvers<Socket>()
     const pending = Promise.withResolvers<Socket>()
@@ -130,8 +202,6 @@ describe('native WebSocket handshake diagnostics', () => {
     const a = makeStream(server.url)
     const b = makeStream(server.url)
     const c = makeStream(server.url)
-    const channels = ['create', 'headers', 'error'].map(name => channel(`undici:request:${name}`))
-    const initial = channels.map(entry => entry.hasSubscribers)
     const aFallback = once(a.stream, 'fallback')
     const bFallback = once(b.stream, 'fallback')
     a.stream.start()
@@ -147,9 +217,9 @@ describe('native WebSocket handshake diagnostics', () => {
 
     c.stream.start()
     const pendingSocket = await pending.promise
-    expect(channels.every(entry => entry.hasSubscribers)).toBe(true)
+    const closed = once(pendingSocket, 'close')
     c.stream.stop()
-    expect(channels.map(entry => entry.hasSubscribers)).toEqual(initial)
-    pendingSocket.destroy()
+    await closed
+    expect(c.warn).not.toHaveBeenCalled()
   })
 })

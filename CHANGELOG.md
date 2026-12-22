@@ -8,6 +8,10 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 - Live update fallback logs summarize connection failures, and token request warnings identify sign-in problems and timeouts without exposing account details.
 
+### Fixed
+
+- Live updates move on from unanswered TCP connections within a bounded reconnect attempt. WebSocket upgrade failures retain their diagnostic codes and respect server retry delays for HTTP 403 and 429 responses.
+
 ## [0.1.2] - 2026-09-01
 
 ### Fixed
