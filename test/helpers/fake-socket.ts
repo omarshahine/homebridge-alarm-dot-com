@@ -36,14 +36,14 @@ export class FakeSocket {
     this.dispatch('message', { data: typeof payload === 'string' ? payload : JSON.stringify(payload) })
   }
 
-  serverClose(code: number): void {
+  serverClose(code: number, reason = ''): void {
     this.closed = true
     this.readyState = 3
-    this.dispatch('close', { code })
+    this.dispatch('close', { code, reason })
   }
 
-  serverError(): void {
-    this.dispatch('error', {})
+  serverError(event: { message?: string, error?: Error } = {}): void {
+    this.dispatch('error', event)
   }
 
   private dispatch(type: string, event: unknown): void {

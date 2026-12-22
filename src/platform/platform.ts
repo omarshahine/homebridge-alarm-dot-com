@@ -134,7 +134,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         }
       })
       this.stream.on('fallback', () => this.startPolling())
-      this.stream.on('authError', (error: unknown) => this.log.warn(`Live updates could not authenticate: ${describeError(error)}`))
+      this.stream.on('authError', () => this.log.warn('Live updates could not authenticate because the session expired'))
       this.stream.start()
 
       this.reconcileTimer = setInterval(() => {

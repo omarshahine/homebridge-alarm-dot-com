@@ -42,6 +42,31 @@ const SENSOR_EVENTS: Record<number, SensorState> = {
 const BYPASS_EVENTS: Record<number, boolean> = { 13: true, 35: false }
 const TAMPER_EVENT = 7
 
+const CLOSE_CATEGORIES = new Map([
+  [1000, 'normal closure'],
+  [1001, 'going away'],
+  [1002, 'protocol error'],
+  [1005, 'no status received'],
+  [1006, 'abnormal closure'],
+  [1008, 'policy violation'],
+  [1011, 'server error'],
+  [1012, 'service restart'],
+  [1013, 'try again later'],
+  [1015, 'TLS failure'],
+])
+
+// Arbitrary error messages and server close reasons can contain credentials
+// or account data. Only log exact matches for known, static runtime messages.
+const SAFE_ERROR_MESSAGES = new Set([
+  'Received network error or non-101 status code.',
+  'Received network error or non-200 status code.',
+  'Server did not set Upgrade header to "websocket".',
+  'Server did not set Connection header to "upgrade".',
+  'Incorrect hash received in Sec-WebSocket-Accept header.',
+  'Sec-WebSocket-Extensions header does not match.',
+  'Protocol was not set in the opening handshake.',
+])
+
 export const MIN_RECONNECT_MS = 5_000
 export const MAX_RECONNECT_MS = 300_000
 
@@ -141,12 +166,14 @@ export class EventStream extends EventEmitter {
       url = await this.options.getUrl()
     } catch (error) {
       this.failures++
+      let diagnostic = 'token request failed'
       if (error instanceof SessionExpiredError) {
+        diagnostic = 'token request failed because the session expired'
         this.emit('authError', error)
       } else {
-        this.logger.warn(`Alarm.com websocket token request failed: ${error instanceof Error ? error.message : String(error)}`)
+        this.logger.warn('Alarm.com websocket token request failed')
       }
-      this.scheduleReconnect()
+      this.scheduleReconnect(diagnostic)
       return
     }
     if (this.stopped) {
@@ -181,10 +208,17 @@ export class EventStream extends EventEmitter {
         this.emit('event', parsed)
       }
     })
-    socket.addEventListener('error', () => {
-      this.logger.debug('Alarm.com websocket error')
+    let errorMessage = 'unavailable'
+    socket.addEventListener('error', (event: { message?: string, error?: unknown }) => {
+      // Node may expose the message on ErrorEvent.error rather than ErrorEvent.message.
+      const message = event.message || (event.error instanceof Error ? event.error.message : '')
+      if (SAFE_ERROR_MESSAGES.has(message)) {
+        errorMessage = message
+      } else if (message && errorMessage === 'unavailable') {
+        errorMessage = 'unrecognized'
+      }
     })
-    socket.addEventListener('close', (event: { code?: number }) => {
+    socket.addEventListener('close', (event: { code?: number, reason?: string }) => {
       if (this.socket !== socket) {
         return
       }
@@ -201,26 +235,28 @@ export class EventStream extends EventEmitter {
         this.failures++
       }
       const code = event.code ?? 0
-      if (code === 1008) {
-        this.logger.debug('Alarm.com websocket rejected the token; a new one will be requested')
-      }
+      const category = CLOSE_CATEGORIES.get(code) ?? 'unknown'
+      const reason = event.reason ? 'with close reason present' : 'with no close reason'
+      const loggedCode = Number.isInteger(event.code) ? event.code : 'unavailable'
+      const diagnostic = `close code ${loggedCode}, reason ${category} ${reason}, error message: ${errorMessage}`
+      this.logger.debug(`Alarm.com websocket closed ${wasOpen ? 'after' : 'before'} opening (${diagnostic})`)
       this.emit('disconnected', code)
       if (this.reconnectImmediately) {
         this.reconnectImmediately = false
         void this.connect()
         return
       }
-      this.scheduleReconnect()
+      this.scheduleReconnect(diagnostic)
     })
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(diagnostic: string): void {
     if (this.stopped) {
       return
     }
     if (this.failures >= this.maxFailures && !this.fallbackAnnounced) {
       this.fallbackAnnounced = true
-      this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers`)
+      this.logger.warn(`Alarm.com live updates failed ${this.failures} times in a row; falling back to polling until the connection recovers (${diagnostic})`)
       this.emit('fallback')
     }
     const exponent = Math.min(Math.max(this.failures - 1, 0), 6)

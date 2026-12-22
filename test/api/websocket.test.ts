@@ -181,6 +181,67 @@ describe('eventStream', () => {
     s.stop()
   })
 
+  it('includes the last failed socket diagnostic in the polling fallback warning', async () => {
+    const warn = vi.fn()
+    const debug = vi.fn()
+    const logger = { debug, warn, info: vi.fn(), error: vi.fn() }
+    const { s, emitted } = stream(undefined, { logger, maxFailuresBeforeFallback: 2 })
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverClose(1006)
+    await vi.advanceTimersByTimeAsync(5_000)
+    const message = 'Received network error or non-101 status code.'
+    FakeSocket.instances[1].serverError({ error: new TypeError(message) })
+    FakeSocket.instances[1].serverClose(1006)
+
+    expect(emitted).toEqual(['disconnected', 'disconnected', 'fallback'])
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining(`failed 2 times in a row; falling back to polling until the connection recovers (close code 1006, reason abnormal closure with no close reason, error message: ${message})`),
+    )
+    s.stop()
+  })
+
+  it('keeps arbitrary errors and close reasons out of logs and does not carry errors over to the next socket', async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    const { s } = stream(undefined, { logger, maxFailuresBeforeFallback: 2 })
+    s.start()
+    await flush()
+    const sensitive = 'ws://example.test/?auth=sample-token sample-account'
+    FakeSocket.instances[0].serverError({ message: sensitive })
+    FakeSocket.instances[0].serverClose(1008, sensitive)
+    await vi.advanceTimersByTimeAsync(5_000)
+    FakeSocket.instances[1].serverError({ message: '' })
+    FakeSocket.instances[1].serverClose(1013)
+
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining(
+      'close code 1008, reason policy violation with close reason present, error message: unrecognized',
+    ))
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(
+      'close code 1013, reason try again later with no close reason, error message: unavailable',
+    ))
+    const logs = JSON.stringify([logger.debug.mock.calls, logger.warn.mock.calls])
+    for (const fragment of ['example.test', '?auth=', 'sample-token', 'sample-account']) {
+      expect(logs).not.toContain(fragment)
+    }
+    s.stop()
+  })
+
+  it('reports a token request failure without reusing socket diagnostics or logging the request error', async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    const getUrl = vi.fn(async () => 'ws://example.test/?auth=sample-token')
+    const { s } = stream(getUrl, { logger, maxFailuresBeforeFallback: 2 })
+    s.start()
+    await flush()
+    FakeSocket.instances[0].serverClose(1006)
+    getUrl.mockRejectedValueOnce(new Error('Request failed for sample-account'))
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    expect(logger.warn).toHaveBeenLastCalledWith(expect.stringContaining('failed 2 times in a row'))
+    expect(logger.warn).toHaveBeenLastCalledWith(expect.stringContaining('(token request failed)'))
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('sample-account')
+    s.stop()
+  })
+
   it('emits authError when the token fetch says the session expired, then keeps retrying', async () => {
     const getUrl = vi.fn(async () => {
       throw new SessionExpiredError('gone')
