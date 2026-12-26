@@ -215,6 +215,7 @@ describe('alarmDotComPlatform', () => {
 
     send(sensor ? 15 : 1)
     expect(value(service, characteristic)).toBe(sensor ? 1 : hap.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED)
+    await vi.advanceTimersByTimeAsync(20_000)
     resumeLogin.resolve()
     await vi.advanceTimersByTimeAsync(0)
     expect(attempts).toBe(2)
@@ -297,6 +298,7 @@ describe('alarmDotComPlatform', () => {
     socket.serverMessage({ EventDateUtc: 'x', UnitId: unitId, DeviceId: deviceId, EventType: 15, EventValue: 0 })
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(1)
 
+    await vi.advanceTimersByTimeAsync(20_000)
     system.resolve({ json: fixture('system.json') })
     await reconcile
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
@@ -345,6 +347,7 @@ describe('alarmDotComPlatform', () => {
     expect(value(door, hap.Characteristic.StatusLowBattery)).toBe(1)
     expect(value(door, hap.Characteristic.StatusActive)).toBe(false)
 
+    await vi.advanceTimersByTimeAsync(20_000)
     await platform.reconcile()
     expect(value(service, hap.Characteristic.SecuritySystemCurrentState)).toBe(hap.Characteristic.SecuritySystemCurrentState.STAY_ARM)
     expect(value(door, hap.Characteristic.ContactSensorState)).toBe(0)
@@ -411,53 +414,75 @@ describe('alarmDotComPlatform', () => {
     platform.shutdown()
   })
 
-  describe('open contact checks', () => {
+  describe('contact checks', () => {
     const CLOSED = 1
     const OPEN = 2
-    const path = '/web/api/devices/sensors/103238342-2'
+    const DOOR = '103238342-2'
+    const LIST = '/web/api/devices/sensors'
+    interface SensorList { data: Array<{ id: string, attributes: Record<string, unknown> }> }
 
-    async function bootDoor() {
-      const routes = routesWithSocket()
-      const route = routes.find(r => r.path === path)!
-      const reply = (state: number) => {
-        const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
-        sensor.attributes.state = state
-        return { json: { data: sensor } }
+    /** The fixture plus extra contacts, so that several contacts can be open at once. */
+    async function bootDoors(count = 1, config: Record<string, unknown> = {}) {
+      const list = fixture<SensorList>('sensors.json')
+      const ids = [DOOR]
+      for (let i = 1; i < count; i++) {
+        const id = `103238342-${100 + i}`
+        ids.push(id)
+        list.data.push({ ...structuredClone(list.data[0]), id })
       }
-      route.reply = reply(CLOSED)
-      const booted = await boot({ reconcileIntervalMinutes: 1440 }, routes)
+      const system = fixture<any>('system.json')
+      const resource = Array.isArray(system.data) ? system.data[0] : system.data
+      resource.relationships.sensors.data.push(...ids.slice(1).map(id => ({ id, type: 'devices/sensor' })))
+      const routes = routesWithSocket()
+      routes.find(r => String(r.path).startsWith('/web/api/systems/systems/'))!.reply = { json: system }
+      const route = routes.find(r => r.path === LIST)!
+      const reply = (states: Record<string, number> = {}) => {
+        const doc = structuredClone(list)
+        for (const sensor of doc.data) {
+          sensor.attributes.state = states[sensor.id] ?? sensor.attributes.state
+        }
+        return { json: doc }
+      }
+      route.reply = reply()
+      const booted = await boot({ reconcileIntervalMinutes: 1440, ...config }, routes)
       const socket = FakeSocket.instances[0]
       socket.serverOpen()
-      const service = booted.registered.find(a => a.displayName === 'Front Door')!.getService(hap.Service.ContactSensor)!
+      booted.calls.length = 0
+      const service = (id: string) => booted.registered.find(a => a.context.id === id)!.getService(hap.Service.ContactSensor)!
       return {
         ...booted,
+        ids,
         socket,
         route,
         reply,
-        send: (eventType: number, deviceId = 2) => socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: deviceId, EventType: eventType, EventValue: 0 }),
-        contact: () => value(service, hap.Characteristic.ContactSensorState),
-        tampered: () => value(service, hap.Characteristic.StatusTampered),
-        reads: () => booted.calls.filter(c => c.url.pathname === path).length,
+        send: (eventType: number, id = DOOR) => {
+          const [UnitId, DeviceId] = id.split('-').map(Number)
+          socket.serverMessage({ EventDateUtc: 'x', UnitId, DeviceId, EventType: eventType, EventValue: 0 })
+        },
+        contact: (id = DOOR) => value(service(id), hap.Characteristic.ContactSensorState),
+        tampered: () => value(service(DOOR), hap.Characteristic.StatusTampered),
+        reads: () => booted.calls.filter(c => c.url.pathname === LIST).length,
+        logins: () => booted.calls.filter(c => c.method === 'POST' && c.url.pathname === LOGIN_PATH).length,
       }
     }
 
-    it('corrects a lost close event', async () => {
-      const { platform, send, contact, reads, log } = await bootDoor()
+    it('corrects a lost close event and then stops', async () => {
+      const { platform, send, contact, reads, log } = await bootDoors()
       send(15)
       await vi.advanceTimersByTimeAsync(29_999)
       expect(contact()).toBe(1)
       expect(reads()).toBe(0)
       await vi.advanceTimersByTimeAsync(1)
       expect(contact()).toBe(0)
-      expect(log.info).toHaveBeenCalledWith(expect.stringContaining('last event code: 15'))
-      await vi.advanceTimersByTimeAsync(24 * 3_600_000)
+      expect(log.info).toHaveBeenCalledWith('Corrected 1 contact sensor after a missed live event')
+      await vi.advanceTimersByTimeAsync(23 * 3_600_000)
       expect(reads()).toBe(1)
       platform.shutdown()
     })
 
-    it('reads with growing pauses while the contact stays open', async () => {
-      const { platform, route, reply, send, contact, tampered, reads } = await bootDoor()
-      route.reply = reply(OPEN)
+    it('reads with growing pauses, 20 times in 8 hours, and keeps tamper', async () => {
+      const { platform, route, reply, send, contact, tampered, reads } = await bootDoors()
+      route.reply = reply({ [DOOR]: OPEN })
       send(15)
       send(7)
       let expected = 0
@@ -467,16 +492,96 @@ describe('alarmDotComPlatform', () => {
         await vi.advanceTimersByTimeAsync(1)
         expect(reads()).toBe(++expected)
       }
+      await vi.advanceTimersByTimeAsync(8 * 3_600_000 - 5_490_000)
+      expect(reads()).toBe(20)
       expect(contact()).toBe(1)
       expect(tampered()).toBe(1)
-      route.reply = reply(CLOSED)
-      await vi.advanceTimersByTimeAsync(1_800_000)
+      platform.shutdown()
+    })
+
+    it('reads 32 open contacts with one request', async () => {
+      const { platform, ids, route, reply, send, contact, calls } = await bootDoors(32)
+      route.reply = reply(Object.fromEntries(ids.map(id => [id, OPEN])))
+      ids.forEach(id => send(15, id))
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(calls.filter(c => c.url.pathname.startsWith('/web/api/devices'))).toHaveLength(1)
+      expect(calls.at(-1)!.url.searchParams.getAll('ids[]')).toEqual(ids)
+      route.reply = reply()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(calls.filter(c => c.url.pathname.startsWith('/web/api/devices'))).toHaveLength(2)
+      expect(ids.map(id => contact(id))).toEqual(ids.map(() => 0))
+      platform.shutdown()
+    })
+
+    it.each([401, 429, 500, 503])('pauses all contacts after HTTP %i without signing in', async (status) => {
+      const { platform, ids, route, reply, send, contact, reads, logins } = await bootDoors(32)
+      ;(platform as any).client.stopSessionUpkeep()
+      route.reply = { status }
+      ids.slice(1).forEach(id => send(15, id))
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(reads()).toBe(1)
+      // A new open contact must not shorten the pause.
+      send(15)
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 1)
+      expect(reads()).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads()).toBe(2)
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+      expect(reads()).toBe(2)
+      route.reply = reply()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads()).toBe(3)
       expect(contact()).toBe(0)
+      expect(logins()).toBe(0)
+      platform.shutdown()
+    })
+
+    it('keeps the pause after a failure when all contacts close and one opens again', async () => {
+      const { platform, route, send, reads } = await bootDoors()
+      route.reply = { status: 429 }
+      send(15)
+      await vi.advanceTimersByTimeAsync(30_000)
+      send(0)
+      send(15)
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 1)
+      expect(reads()).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads()).toBe(2)
+      platform.shutdown()
+    })
+
+    it('does not restart the pause on a repeated open event', async () => {
+      const { platform, route, reply, send, reads } = await bootDoors()
+      route.reply = reply({ [DOOR]: OPEN })
+      for (let second = 0; second < 90; second += 10) {
+        send(15)
+        await vi.advanceTimersByTimeAsync(10_000)
+      }
+      expect(reads()).toBe(2)
+      send(15)
+      await vi.advanceTimersByTimeAsync(119_999)
+      expect(reads()).toBe(2)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads()).toBe(3)
+      platform.shutdown()
+    })
+
+    it('checks a newly opened contact soon although another one has been open for hours', async () => {
+      const { platform, ids, route, reply, send, contact, reads } = await bootDoors(2)
+      route.reply = reply({ [ids[1]]: OPEN })
+      send(15, ids[1])
+      await vi.advanceTimersByTimeAsync(4 * 3_600_000)
+      const before = reads()
+      send(15)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(reads()).toBe(before + 1)
+      expect(contact()).toBe(0)
+      expect(contact(ids[1])).toBe(1)
       platform.shutdown()
     })
 
     it.each(['close event', 'shutdown'])('makes no request after a %s', async (end) => {
-      const { platform, send, reads } = await bootDoor()
+      const { platform, send, reads } = await bootDoors()
       send(15)
       if (end === 'shutdown') {
         platform.shutdown()
@@ -488,288 +593,181 @@ describe('alarmDotComPlatform', () => {
       platform.shutdown()
     })
 
-    it('ignores a read that a newer open event overtakes and checks again', async () => {
-      const { platform, route, reply, send, contact, reads } = await bootDoor()
-      const read = Promise.withResolvers<{ json: unknown }>()
-      route.reply = () => read.promise
-      send(15)
+    it.each([
+      { live: 'open', code: 15, stale: CLOSED, shown: 1 },
+      { live: 'closed', code: 0, stale: OPEN, shown: 0 },
+    ])('does not reverse a live $live event with a REST answer read shortly after it', async ({ code, stale, shown }) => {
+      const { platform, route, reply, send, contact, reads } = await bootDoors()
+      send(code === 0 ? 15 : 0)
+      send(code)
+      route.reply = reply({ [DOOR]: stale })
+      await vi.advanceTimersByTimeAsync(19_000)
+      await platform.reconcile()
+      expect(contact()).toBe(shown)
+      // The next check decides, also when no contact is open.
+      const before = reads()
       await vi.advanceTimersByTimeAsync(30_000)
+      expect(reads()).toBe(before + 1)
+      expect(contact()).toBe(1 - shown)
+      platform.shutdown()
+    })
+
+    it('does not reverse a live event of one contact in a check that another contact started', async () => {
+      const { platform, ids, route, reply, send, contact } = await bootDoors(2)
+      route.reply = reply({ [ids[1]]: OPEN })
+      send(15, ids[1])
+      await vi.advanceTimersByTimeAsync(20_000)
       send(15)
-      read.resolve(reply(CLOSED))
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(contact()).toBe(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(contact()).toBe(0)
+      platform.shutdown()
+    })
+
+    it('keeps an event that arrives while a check is in flight, with one request at a time', async () => {
+      const { platform, ids, route, reply, send, contact, reads } = await bootDoors(2)
+      const slow = Promise.withResolvers<{ json: unknown }>()
+      route.reply = () => slow.promise
+      send(15)
+      send(15, ids[1])
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(contact(ids[1])).toBe(1)
+      send(0)
+      send(15)
+      await vi.advanceTimersByTimeAsync(300_000)
+      route.reply = reply()
+      slow.resolve(reply())
+      await vi.advanceTimersByTimeAsync(0)
+      expect(reads()).toBe(1)
+      expect(contact()).toBe(1)
+      expect(contact(ids[1])).toBe(0)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(contact()).toBe(0)
+      platform.shutdown()
+    })
+
+    it('does not let a slow check override a newer full refresh', async () => {
+      const { platform, route, reply, send, contact } = await bootDoors()
+      const slow = Promise.withResolvers<{ json: unknown }>()
+      route.reply = () => slow.promise
+      send(15)
+      await vi.advanceTimersByTimeAsync(31_000)
+      route.reply = reply({ [DOOR]: OPEN })
+      await platform.reconcile()
+      slow.resolve(reply())
       await vi.advanceTimersByTimeAsync(0)
       expect(contact()).toBe(1)
-      expect(reads()).toBe(1)
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(contact()).toBe(0)
-      expect(reads()).toBe(2)
       platform.shutdown()
     })
 
-    it.each([0, 9, 10])('keeps checking after a failed read and inconclusive state %i', async (state) => {
-      const { platform, route, reply, send, contact } = await bootDoor()
-      route.reply = { status: 500 }
+    it.each([0, 9, 10])('stays open and keeps checking after inconclusive state %i', async (state) => {
+      const { platform, route, reply, send, contact } = await bootDoors()
+      route.reply = reply({ [DOOR]: state })
       send(15)
       await vi.advanceTimersByTimeAsync(30_000)
-      route.reply = reply(state)
+      expect(contact()).toBe(1)
+      await platform.reconcile()
+      expect(contact()).toBe(1)
+      route.reply = reply()
       await vi.advanceTimersByTimeAsync(60_000)
-      expect(contact()).toBe(1)
-      route.reply = reply(CLOSED)
-      await vi.advanceTimersByTimeAsync(120_000)
       expect(contact()).toBe(0)
-      platform.shutdown()
-    })
-
-    it('does not sign in or read while there is no session', async () => {
-      const { platform, socket, send, calls } = await bootDoor()
-      const client = (platform as any).client
-      send(15)
-      client.stopSessionUpkeep()
-      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 0, FlagMask: 1 })
-      await vi.advanceTimersByTimeAsync(1_000)
-      client.loggedIn = false
-      const before = calls.length
-      await vi.advanceTimersByTimeAsync(600_000)
-      expect(calls).toHaveLength(before)
-      client.loggedIn = true
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(calls).toHaveLength(before + 1)
-      platform.shutdown()
-    })
-
-    it('leaves the reading to polling while live updates are down', async () => {
-      const { platform, socket, send, contact, reads } = await bootDoor()
-      send(15)
-      vi.spyOn(platform, 'reconcile').mockResolvedValue()
-      ;(platform as any).startPolling()
-      await vi.advanceTimersByTimeAsync(600_000)
-      expect(reads()).toBe(0)
-      ;(platform as any).stopPolling()
-      expect(socket.closed).toBe(false)
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(contact()).toBe(0)
-      platform.shutdown()
-    })
-
-    it.each([100, 103])('refreshes on code %i and checks again when that read is still open', async (code) => {
-      const { platform, route, reply, send, contact, reads } = await bootDoor()
-      route.reply = reply(OPEN)
-      send(code)
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(contact()).toBe(1)
-      route.reply = reply(CLOSED)
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(contact()).toBe(0)
-      expect(reads()).toBe(2)
-      platform.shutdown()
-    })
-
-    it('refreshes a known device on a status frame and ignores other devices', async () => {
-      const { platform, socket, send, contact, calls } = await bootDoor()
-      const reconcile = vi.spyOn(platform, 'reconcile')
-      send(15)
-      const before = calls.length
-      for (const DeviceId of [2, 3, 999]) {
-        socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId, NewState: 0, FlagMask: 1 })
-      }
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(contact()).toBe(0)
-      expect(calls.slice(before).map(c => c.url.pathname)).toEqual([path])
-      await vi.advanceTimersByTimeAsync(40_000)
-      expect(reconcile).not.toHaveBeenCalled()
       platform.shutdown()
     })
 
     it('checks a contact that a full refresh found open and stops when it is removed', async () => {
-      const { platform, routes, contact, reads } = await bootDoor()
-      const list = routes.find(r => r.path === '/web/api/devices/sensors')!
-      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
-      sensors.data[0].attributes.state = OPEN
-      list.reply = { json: sensors }
+      const { platform, route, reply, contact, reads } = await bootDoors()
+      const open = reply({ [DOOR]: OPEN })
+      route.reply = open
       await platform.reconcile()
       expect(contact()).toBe(1)
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(contact()).toBe(0)
-      expect(reads()).toBe(1)
-
+      route.reply = { json: { data: open.json.data.slice(1) } }
       await platform.reconcile()
-      expect((platform as any).openChecks.size).toBe(1)
-      list.reply = { json: { data: sensors.data.slice(1) } }
-      await platform.reconcile()
-      expect((platform as any).openChecks.size).toBe(0)
+      const before = reads()
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      expect(reads()).toBe(before)
       platform.shutdown()
     })
 
     it('checks a contact that is open at startup', async () => {
       const routes = routesWithSocket()
-      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
-      sensors.data[0].attributes.state = OPEN
-      routes.find(r => r.path === '/web/api/devices/sensors')!.reply = { json: sensors }
+      const list = fixture<SensorList>('sensors.json')
+      list.data[0].attributes.state = OPEN
+      const route = routes.find(r => r.path === LIST)!
+      route.reply = { json: list }
       const { platform, registered } = await boot({}, routes)
-      const service = registered.find(a => a.displayName === 'Front Door')!.getService(hap.Service.ContactSensor)!
+      const service = registered.find(a => a.context.id === DOOR)!.getService(hap.Service.ContactSensor)!
       FakeSocket.instances[0].serverOpen()
       expect(value(service, hap.Characteristic.ContactSensorState)).toBe(1)
+      route.reply = { json: fixture('sensors.json') }
       await vi.advanceTimersByTimeAsync(30_000)
       expect(value(service, hap.Characteristic.ContactSensorState)).toBe(0)
       platform.shutdown()
     })
 
-    it('starts again with a short pause when a refresh read closed and then open', async () => {
-      const { platform, route, reply, send, contact, reads } = await bootDoor()
-      route.reply = reply(OPEN)
+    it('does not read while there is no session or while polling', async () => {
+      const { platform, send, contact, calls } = await bootDoors()
+      const client = (platform as any).client
+      client.stopSessionUpkeep()
       send(15)
-      await vi.advanceTimersByTimeAsync(30_000 + 60_000 + 120_000)
-      route.reply = reply(CLOSED)
-      send(100)
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(contact()).toBe(0)
-      route.reply = reply(OPEN)
-      send(100)
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(contact()).toBe(1)
-      route.reply = reply(CLOSED)
-      const before = reads()
+      client.loggedIn = false
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(calls).toHaveLength(0)
+      client.loggedIn = true
+      vi.spyOn(platform, 'reconcile').mockResolvedValue()
+      ;(platform as any).startPolling()
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(calls).toHaveLength(0)
+      ;(platform as any).stopPolling()
       await vi.advanceTimersByTimeAsync(30_000)
-      expect(contact()).toBe(0)
-      expect(reads()).toBe(before + 1)
-      platform.shutdown()
-    })
-
-    it.each([0, 9, 10])('stays open and keeps checking after an inconclusive refresh (state %i)', async (state) => {
-      const { platform, routes, route, reply, send, contact } = await bootDoor()
-      send(15)
-      route.reply = reply(state)
-      send(100)
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(contact()).toBe(1)
-      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
-      sensors.data[0].attributes.state = state
-      routes.find(r => r.path === '/web/api/devices/sensors')!.reply = { json: sensors }
-      await platform.reconcile()
-      expect(contact()).toBe(1)
-      route.reply = reply(CLOSED)
-      await vi.advanceTimersByTimeAsync(28_000)
+      expect(calls).toHaveLength(1)
       expect(contact()).toBe(0)
       platform.shutdown()
     })
 
-    it('does not let a delayed read override a newer one', async () => {
-      const { platform, routes, route, reply, send, contact } = await bootDoor()
-      const slow = Promise.withResolvers<{ json: unknown }>()
-      route.reply = () => slow.promise
-      send(15)
-      await vi.advanceTimersByTimeAsync(30_000)
-      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
-      sensors.data[0].attributes.state = OPEN
-      routes.find(r => r.path === '/web/api/devices/sensors')!.reply = { json: sensors }
-      await platform.reconcile()
-      slow.resolve(reply(CLOSED))
-      await vi.advanceTimersByTimeAsync(0)
-      expect(contact()).toBe(1)
-      route.reply = reply(CLOSED)
-      await vi.advanceTimersByTimeAsync(60_000)
-      expect(contact()).toBe(0)
-      platform.shutdown()
-    })
-
-    it('does not sign in when the server rejects the session of a background read', async () => {
-      const { platform, socket, route, reply, send, contact, reads, calls } = await bootDoor()
-      const logins = () => calls.filter(c => c.method === 'POST' && c.url.pathname === LOGIN_PATH).length
-      const before = logins()
-      route.reply = { status: 401 }
-      send(15)
-      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 0, FlagMask: 1 })
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(reads()).toBe(2)
-      expect(logins()).toBe(before)
-      route.reply = reply(CLOSED)
-      await vi.advanceTimersByTimeAsync(60_000)
-      expect(contact()).toBe(0)
-      platform.shutdown()
-    })
-
-    it.each([2, 10])('applies the other fields of a read that does not confirm a close (state %i)', async (state) => {
-      const { platform, registered, route, send, contact } = await bootDoor()
-      const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
-      Object.assign(sensor.attributes, { state, lowBattery: true, isMalfunctioning: true })
-      route.reply = { json: { data: sensor } }
-      send(15)
-      await vi.advanceTimersByTimeAsync(30_000)
-      const service = registered.find(a => a.displayName === 'Front Door')!.getService(hap.Service.ContactSensor)!
-      expect(contact()).toBe(1)
-      expect(value(service, hap.Characteristic.StatusLowBattery)).toBe(1)
-      expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
-      platform.shutdown()
-    })
-
-    it('keeps tamper after a status frame', async () => {
-      const { platform, socket, route, reply, send, tampered, reads } = await bootDoor()
-      route.reply = reply(OPEN)
-      send(15)
-      send(7)
-      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 1, FlagMask: 1 })
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(reads()).toBe(1)
-      expect(tampered()).toBe(1)
-      platform.shutdown()
-    })
-
-    it('does not read the panel on a status frame during command recovery', async () => {
-      const { platform, routes, registered, socket, calls } = await bootDoor()
-      const panelPath = '/web/api/devices/partitions/103238342-1'
-      const recovery = Promise.withResolvers<{ json: unknown }>()
-      const partitions = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('partitions.json')
-      let panelReads = 0
-      routes.push(
-        { method: 'POST', path: `${panelPath}/armAway`, reply: () => {
-          throw new DOMException('timeout', 'TimeoutError')
-        } },
-        { method: 'GET', path: panelPath, reply: () => ++panelReads === 1 ? recovery.promise : { json: partitions } },
-      )
-      const service = registered.find(a => a.displayName === 'Home')!.getService(hap.Service.SecuritySystem)!
-      await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(hap.Characteristic.SecuritySystemTargetState.AWAY_ARM)
-      await vi.advanceTimersByTimeAsync(0)
-      expect(panelReads).toBe(1)
-      const before = calls.length
-      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 1, NewState: 1, FlagMask: 1 })
-      await vi.advanceTimersByTimeAsync(5_000)
-      expect(panelReads).toBe(1)
-      expect(calls).toHaveLength(before)
-      recovery.resolve({ json: partitions })
-      await vi.advanceTimersByTimeAsync(0)
-      platform.shutdown()
-    })
-
-    it('makes 20 reads for a contact that stays open for 8 hours', async () => {
-      const { platform, route, reply, send, reads } = await bootDoor()
-      route.reply = reply(OPEN)
-      send(15)
-      await vi.advanceTimersByTimeAsync(8 * 3_600_000)
-      expect(reads()).toBe(20)
-      platform.shutdown()
-    })
-
-    it('logs no device ID for an event of an unknown device', async () => {
-      const { platform, send, log } = await boot({ logLevel: 'debug' }).then(booted => ({
-        ...booted,
-        send: (eventType: number) => FakeSocket.instances[0].serverMessage({ EventDateUtc: 'x', UnitId: 555000111, DeviceId: 77, EventType: eventType, EventValue: 0 }),
-      }))
-      FakeSocket.instances[0].serverOpen()
-      send(777)
-      send(15)
-      const lines = [log.debug, log.info, log.warn, log.error].flatMap(fn => (fn as any).mock.calls.flat()).join('\n')
-      expect(lines).toContain('for an unknown device')
-      expect(lines).not.toContain('555000111')
-      platform.shutdown()
-    })
-
-    it('logs an unknown event code once without device details', async () => {
-      const { platform, send, log } = await bootDoor()
-      for (const code of [777, 777, 100, 15, 0]) {
-        send(code)
+    it('starts no read on status frames', async () => {
+      const { platform, ids, socket, calls } = await bootDoors(32)
+      for (let wave = 0; wave < 3; wave++) {
+        for (const id of [...ids, '103238342-1', '103238342-3', '103238342-9']) {
+          const [UnitId, DeviceId] = id.split('-').map(Number)
+          socket.serverMessage({ EventDateUtc: 'x', UnitId, DeviceId, NewState: 1, FlagMask: 1 })
+        }
+        await vi.advanceTimersByTimeAsync(2_000)
       }
-      send(777, 3)
+      await vi.advanceTimersByTimeAsync(40_000)
+      expect(calls).toHaveLength(0)
+      platform.shutdown()
+    })
+
+    it('logs an unknown event code once', async () => {
+      const { platform, send, log } = await bootDoors()
+      ;[777, 777, 100, 101, 103, 15, 0].forEach(code => send(code))
+      send(777, '103238342-3')
       const lines = (log.info as any).mock.calls.map((c: unknown[]) => c[0]).filter((m: string) => m.includes('event code'))
       expect(lines).toEqual(['Alarm.com sent an unknown event code: 777'])
+      platform.shutdown()
+    })
+
+    it('logs no device ID for events, checks and single-device reads', async () => {
+      const { platform, routes, route, send, log, reads } = await bootDoors(1, { logLevel: 'debug' })
+      const single = routes.find(r => r.path === `${LIST}/${DOOR}`)!
+      for (const fn of [log.debug, log.info, log.warn, log.error]) {
+        (fn as any).mockClear()
+      }
+      send(777)
+      send(777, '555000111-77')
+      await vi.advanceTimersByTimeAsync(2_000)
+      single.reply = { status: 500 }
+      send(100)
+      send(15)
+      route.reply = { status: 500 }
+      await vi.advanceTimersByTimeAsync(40_000)
+      expect(reads()).toBeGreaterThan(0)
+      const lines = [log.debug, log.info, log.warn, log.error].flatMap(fn => (fn as any).mock.calls.flat()).join('\n')
+      expect(lines).toContain('for an unknown device')
+      expect(lines).toContain('Could not refresh a device: HTTP 500')
+      expect(lines).toContain('Could not check open contact sensors (HTTP 500)')
+      expect(lines).not.toMatch(/\d+-\d+/)
       platform.shutdown()
     })
   })

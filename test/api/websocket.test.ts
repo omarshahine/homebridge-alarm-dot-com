@@ -32,11 +32,8 @@ describe('parseFrame', () => {
   it('returns a bare event for unknown types and ignores non-event frames', () => {
     expect(parseFrame(JSON.stringify({ ...base, DeviceId: 2, EventType: 999 }))).toEqual({ deviceId: '103238342-2', eventType: 999 })
     expect(parseFrame(JSON.stringify({ ChangeDateUtc: 'x', UnitId: 1, DeviceId: 2, Property: 1, PropertyValue: 7000 }))).toBeUndefined()
+    expect(parseFrame(JSON.stringify({ EventDateUtc: 'x', UnitId: 1, DeviceId: 2, NewState: 1, FlagMask: 1 }))).toBeUndefined()
     expect(parseFrame('not json')).toBeUndefined()
-  })
-
-  it('reports a status frame as a change without a state', () => {
-    expect(parseFrame(JSON.stringify({ EventDateUtc: 'x', UnitId: 1, DeviceId: 2, NewState: 1, FlagMask: 1 }))).toEqual({ deviceId: '1-2' })
   })
 })
 

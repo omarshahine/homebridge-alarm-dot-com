@@ -306,11 +306,17 @@ export class AlarmDotComClient extends EventEmitter {
     return parsePartition(resource)
   }
 
-  async getSensor(id: string, kind: SensorKind, onReadStart?: () => void, signInOnExpiry = true): Promise<Sensor> {
+  async getSensor(id: string, kind: SensorKind, onReadStart?: () => void): Promise<Sensor> {
     const collection = kind === 'water' ? 'waterSensors' : 'sensors'
-    const res = await this.readDevices(`${collection}/${id}`, onReadStart, signInOnExpiry)
+    const res = await this.readDevices(`${collection}/${id}`, onReadStart)
     const [resource] = resourcesOf(res.body)
     return parseSensor(resource, kind)
+  }
+
+  /** Read sensors in batches. Never signs in: an expired session is an error for the caller. */
+  async getSensors(ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<Sensor[]> {
+    const resources = await this.fetchCollection('sensors', ids, onReadStart, false)
+    return resources.map(r => parseSensor(r, 'sensor'))
   }
 
   private readDevices(path: string, onReadStart?: () => void, signInOnExpiry = true) {
@@ -321,13 +327,13 @@ export class AlarmDotComClient extends EventEmitter {
     return signInOnExpiry ? this.withSession(read) : read()
   }
 
-  private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<JsonApiResource[]> {
+  private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void, signInOnExpiry = true): Promise<JsonApiResource[]> {
     const resources: JsonApiResource[] = []
     for (let i = 0; i < ids.length; i += BATCH_SIZE) {
       const chunk = ids.slice(i, i + BATCH_SIZE)
       const query = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join('&')
       try {
-        const res = await this.readDevices(`${collection}?${query}`, () => onReadStart?.(chunk))
+        const res = await this.readDevices(`${collection}?${query}`, () => onReadStart?.(chunk), signInOnExpiry)
         resources.push(...resourcesOf(res.body))
       } catch (error) {
         if (error instanceof NotAuthorizedError) {

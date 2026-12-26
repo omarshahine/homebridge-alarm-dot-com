@@ -11,11 +11,9 @@ import { hostname } from 'node:os'
 import { AuthStore } from '../api/auth-store.js'
 import { AlarmDotComClient, describeError } from '../api/client.js'
 import { AccountLockedError, InvalidCredentialsError, MfaSetupRequiredError, OtpRequiredError, safeRequestErrorDetail } from '../api/errors.js'
-import { SensorState } from '../api/types.js'
 import { EventStream, isKnownEventType } from '../api/websocket.js'
 import { PLATFORM_NAME, PLUGIN_NAME, USER_AGENT } from '../settings.js'
 import { parseConfig } from './config.js'
-import { isInconclusiveContactState } from './mapping.js'
 import { PartitionAccessory } from './partition.js'
 import { planAccessories } from './registry.js'
 import { SensorAccessory } from './sensor.js'
@@ -30,27 +28,16 @@ export const LOGIN_RETRY_SCHEDULE_MS = [30_000, 60_000, 120_000, 300_000, 600_00
 export const UNKNOWN_DEVICE_RECONCILE_DELAY_MS = 30_000
 export const SINGLE_DEVICE_REFRESH_DELAY_MS = 2_000
 export const RECONCILE_AFTER_DOWNTIME_MS = 30_000
-export const OPEN_CHECK_FIRST_DELAY_MS = 30_000
-export const OPEN_CHECK_MAX_DELAY_MS = 30 * 60_000
+export const CONTACT_CHECK_FIRST_DELAY_MS = 30_000
+export const CONTACT_CHECK_FAILURE_PAUSE_MS = 5 * 60_000
+export const CONTACT_CHECK_MAX_DELAY_MS = 30 * 60_000
 
 type Handler = PartitionAccessory | SensorAccessory
 
-/** When a REST read started: relative to live events, and to other REST reads. */
 interface DeviceRead {
+  handler: Handler
   revision: number
-  order: number
-}
-
-interface PendingRefresh {
-  timer: NodeJS.Timeout
-  /** Requested only by status frames, so not worth a new sign-in. */
-  statusOnly: boolean
-}
-
-interface OpenCheck {
-  timer?: NodeJS.Timeout
-  delayMs: number
-  lastEventType?: number
+  startedAt: number
 }
 
 export class AlarmDotComPlatform implements DynamicPlatformPlugin {
@@ -64,12 +51,16 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private reconcileTimer?: NodeJS.Timeout
   private pollTimer?: NodeJS.Timeout
   private pendingReconcile?: NodeJS.Timeout
-  private readonly pendingRefresh = new Map<string, PendingRefresh>()
-  private readonly appliedReads = new WeakMap<SensorAccessory, number>()
-  private readCount = 0
-  private readonly openChecks = new Map<SensorAccessory, OpenCheck>()
+  private readonly pendingRefresh = new Map<string, NodeJS.Timeout>()
   private readonly loggedSkips = new Set<string>()
   private readonly loggedEventTypes = new Set<number>()
+  private readonly openContacts = new Set<SensorAccessory>()
+  private checkTimer?: NodeJS.Timeout
+  private checkDueAt = 0
+  private checkDelayMs = CONTACT_CHECK_FIRST_DELAY_MS
+  private checkHoldUntil = 0
+  private checkFailures = 0
+  private checking = false
   private stopped = false
 
   constructor(
@@ -188,13 +179,12 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     if (this.pendingReconcile) {
       clearTimeout(this.pendingReconcile)
     }
-    for (const { timer } of this.pendingRefresh.values()) {
+    for (const timer of this.pendingRefresh.values()) {
       clearTimeout(timer)
     }
     this.pendingRefresh.clear()
-    for (const handler of this.openChecks.keys()) {
-      this.stopOpenCheck(handler)
-    }
+    this.openContacts.clear()
+    this.stopContactCheck()
   }
 
   async reconcile(): Promise<void> {
@@ -202,15 +192,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
-      const reads = new Map<Handler, DeviceRead>()
-      const snapshot = await this.client.getSnapshot((ids) => {
-        for (const id of ids) {
-          const handler = this.handlers.get(id)
-          if (handler) {
-            reads.set(handler, this.beginRead(handler))
-          }
-        }
-      })
+      const reads = new Map<string, DeviceRead>()
+      const snapshot = await this.client.getSnapshot(ids => this.recordReads(reads, ids))
       if (!this.stopped) {
         this.applySnapshot(snapshot, reads)
       }
@@ -262,7 +245,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     return undefined
   }
 
-  private applySnapshot(snapshot: DeviceSnapshot, reads: ReadonlyMap<Handler, DeviceRead>): void {
+  private applySnapshot(snapshot: DeviceSnapshot, reads: ReadonlyMap<string, DeviceRead>): void {
     if (!this.config) {
       return
     }
@@ -290,10 +273,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       for (const accessory of toRemove) {
         this.cached.delete(accessory.UUID)
         const id = accessory.context.id as string
-        const handler = this.handlers.get(id)
-        if (handler instanceof SensorAccessory) {
-          this.stopOpenCheck(handler)
-        }
+        this.untrackContact(this.handlers.get(id))
         this.handlers.delete(id)
       }
     }
@@ -314,7 +294,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     for (const device of plan.keep) {
       const handler = this.handlers.get(device.id)
       if (handler) {
-        this.applyRead(handler, device.device, reads.get(handler))
+        const read = reads.get(device.id)
+        this.applyRead(handler, device.device, read?.handler === handler ? read : undefined)
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -330,19 +311,11 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       ? new PartitionAccessory({ ...context, client: this.client!, armingModes: this.config!.armingModes }, accessory, device.device as never)
       : new SensorAccessory(context, accessory, device.device as never, device.kind)
     this.handlers.set(device.id, handler)
-    this.syncOpenCheck(handler)
+    this.trackContact(handler)
   }
 
   private handleEvent(event: DeviceEvent): void {
     const handler = this.handlers.get(event.deviceId)
-    if (event.eventType === undefined) {
-      // Status frames can come from any device on the account. Only refresh sensors
-      // we expose, and not motion sensors, which change too often to read each time.
-      if (handler instanceof SensorAccessory && handler.kind !== 'motion') {
-        this.scheduleRefresh(handler, true)
-      }
-      return
-    }
     if (!isKnownEventType(event.eventType) && !this.loggedEventTypes.has(event.eventType)) {
       this.loggedEventTypes.add(event.eventType)
       this.log.info(`Alarm.com sent an unknown event code: ${event.eventType}`)
@@ -360,151 +333,144 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     const carriesState = event.partitionState !== undefined || event.alarm !== undefined || event.sensorState !== undefined || event.bypassed !== undefined || event.tampered
     if (carriesState) {
       handler.applyEvent(event)
-    } else {
-      this.scheduleRefresh(handler)
+      this.trackContact(handler)
+      return
     }
-    if (handler instanceof SensorAccessory && handler.kind === 'contact') {
-      if (event.sensorState === SensorState.Open) {
-        this.startOpenCheck(handler)
-      } else if (event.sensorState !== undefined) {
-        this.stopOpenCheck(handler)
-      }
-      const check = this.openChecks.get(handler)
-      if (check) {
-        check.lastEventType = event.eventType
+    this.scheduleRefresh(handler)
+  }
+
+  private recordReads(reads: Map<string, DeviceRead>, ids: readonly string[]): void {
+    for (const id of ids) {
+      const handler = this.handlers.get(id)
+      if (handler) {
+        reads.set(id, { handler, revision: handler.liveRevision, startedAt: Date.now() })
       }
     }
+  }
+
+  private applyRead(handler: Handler, device: unknown, read?: DeviceRead): void {
+    if (handler instanceof PartitionAccessory) {
+      handler.update(device as Partition, read?.revision ?? 0)
+      return
+    }
+    handler.update(device as Sensor, read?.revision ?? 0, read?.startedAt)
+    this.trackContact(handler)
   }
 
   /**
-   * A close event can get lost, so read an open contact by REST until it closes.
-   * The pause doubles after each read to keep the number of requests small.
+   * A close event can get lost. While at least one contact is open, one shared check
+   * reads all contacts, with a pause that doubles after each read.
    */
-  private startOpenCheck(handler: SensorAccessory): void {
-    this.stopOpenCheck(handler)
-    const check: OpenCheck = { delayMs: OPEN_CHECK_FIRST_DELAY_MS }
-    this.openChecks.set(handler, check)
-    this.scheduleOpenCheck(handler, check)
-  }
-
-  /** After a REST update: check an open contact, and stop when it is not open. */
-  private syncOpenCheck(handler: Handler): void {
-    if (!(handler instanceof SensorAccessory) || handler.kind !== 'contact') {
+  private trackContact(handler: Handler): void {
+    if (!(handler instanceof SensorAccessory) || !handler.needsCheck) {
+      this.untrackContact(handler)
       return
     }
-    if (handler.sensor.state !== SensorState.Open) {
-      this.stopOpenCheck(handler)
-    } else if (!this.openChecks.has(handler)) {
-      this.startOpenCheck(handler)
+    // A repeated open event must not change the schedule.
+    if (this.openContacts.has(handler)) {
+      return
+    }
+    this.openContacts.add(handler)
+    this.checkDelayMs = CONTACT_CHECK_FIRST_DELAY_MS
+    if (!this.checking) {
+      this.scheduleContactCheck()
     }
   }
 
-  private stopOpenCheck(handler: SensorAccessory): void {
-    clearTimeout(this.openChecks.get(handler)?.timer)
-    this.openChecks.delete(handler)
+  private untrackContact(handler?: Handler): void {
+    if (handler instanceof SensorAccessory && this.openContacts.delete(handler) && this.openContacts.size === 0) {
+      this.stopContactCheck()
+    }
   }
 
-  private scheduleOpenCheck(handler: SensorAccessory, check: OpenCheck): void {
-    check.timer = setTimeout(() => {
-      void this.runOpenCheck(handler, check)
-    }, check.delayMs)
-    check.timer.unref()
+  private stopContactCheck(): void {
+    clearTimeout(this.checkTimer)
+    this.checkTimer = undefined
   }
 
-  private async runOpenCheck(handler: SensorAccessory, check: OpenCheck): Promise<void> {
-    // A full refresh may have closed or replaced the sensor in the meantime.
-    if (!this.client || this.handlers.get(handler.id) !== handler || handler.sensor.state !== SensorState.Open) {
-      this.stopOpenCheck(handler)
+  /** Can move a planned check forward, but never back, and never into a pause after a failure. */
+  private scheduleContactCheck(): void {
+    const dueAt = Math.max(Date.now() + this.checkDelayMs, this.checkHoldUntil)
+    if (this.checkTimer && this.checkDueAt <= dueAt) {
+      return
+    }
+    this.stopContactCheck()
+    this.checkDueAt = dueAt
+    this.checkTimer = setTimeout(() => {
+      this.checkTimer = undefined
+      void this.checkContacts()
+    }, dueAt - Date.now())
+    this.checkTimer.unref()
+  }
+
+  private async checkContacts(): Promise<void> {
+    if (!this.client || this.stopped) {
       return
     }
     // Polling already reads every device. Checks never sign in, so they cannot lock the
     // account; keep-alive and the full refresh renew the session.
     if (this.pollTimer || !this.client.isLoggedIn) {
-      this.scheduleOpenCheck(handler, check)
+      this.scheduleContactCheck()
       return
     }
+    this.checking = true
+    this.checkDelayMs = Math.min(this.checkDelayMs * 2, CONTACT_CHECK_MAX_DELAY_MS)
+    const contacts = [...this.handlers.values()].filter(h => h instanceof SensorAccessory && h.kind === 'contact').map(h => h.id)
     try {
-      let read: DeviceRead | undefined
-      const sensor = await this.client.getSensor(handler.id, handler.sensorKind, () => {
-        read = this.beginRead(handler)
-      }, false)
-      // A newer event, a shutdown, or a removed device makes this read obsolete.
-      if (this.openChecks.get(handler) !== check || this.handlers.get(handler.id) !== handler) {
+      const reads = new Map<string, DeviceRead>()
+      const sensors = await this.client.getSensors(contacts, ids => this.recordReads(reads, ids))
+      if (this.stopped) {
         return
       }
-      const confirmsClose = sensor.state !== SensorState.Open && !isInconclusiveContactState(sensor.state)
-      if (this.applyRead(handler, sensor, read, !confirmsClose) && confirmsClose) {
-        this.log.info(`Corrected a contact sensor that closed without a usable live event (last event code: ${check.lastEventType ?? 'none'})`)
-        return
+      this.checkFailures = 0
+      let corrected = 0
+      for (const sensor of sensors) {
+        const read = reads.get(sensor.id)
+        const handler = this.handlers.get(sensor.id)
+        if (read && handler instanceof SensorAccessory && handler === read.handler) {
+          corrected += handler.confirmState(sensor.state, read.revision, read.startedAt) ? 1 : 0
+          this.trackContact(handler)
+        }
+      }
+      if (corrected > 0) {
+        this.log.info(`Corrected ${corrected} contact sensor${corrected === 1 ? '' : 's'} after a missed live event`)
       }
     } catch (error) {
-      this.logger.debug(`Could not check an open contact sensor: ${describeError(error)}`)
-      if (this.openChecks.get(handler) !== check) {
-        return
-      }
+      const pause = Math.min(CONTACT_CHECK_FAILURE_PAUSE_MS * 2 ** this.checkFailures++, CONTACT_CHECK_MAX_DELAY_MS)
+      this.checkHoldUntil = Date.now() + pause
+      this.logger.debug(`Could not check open contact sensors (${safeRequestErrorDetail(error) ?? 'unexpected error'}); next check in at least ${pause / 60_000} min`)
+    } finally {
+      this.checking = false
     }
-    check.delayMs = Math.min(check.delayMs * 2, OPEN_CHECK_MAX_DELAY_MS)
-    this.scheduleOpenCheck(handler, check)
+    if (!this.stopped && this.openContacts.size > 0) {
+      this.scheduleContactCheck()
+    }
   }
 
-  private beginRead(handler: Handler): DeviceRead {
-    return { revision: handler.liveRevision, order: ++this.readCount }
-  }
-
-  /** False when a read that started later was already accepted. */
-  private acceptRead(handler: SensorAccessory, read?: DeviceRead): boolean {
-    const order = read?.order ?? 0
-    if (order < (this.appliedReads.get(handler) ?? 0)) {
-      return false
-    }
-    this.appliedReads.set(handler, order)
-    return true
-  }
-
-  /** REST has no tamper field, so a read that proves nothing about tamper must keep it. */
-  private applyRead(handler: Handler, device: unknown, read?: DeviceRead, keepTamper = false): boolean {
-    if (handler instanceof PartitionAccessory) {
-      handler.update(device as Partition, read?.revision ?? 0)
-      return true
-    }
-    if (!this.acceptRead(handler, read)) {
-      return false
-    }
-    handler.update(device as Sensor, read?.revision ?? 0, keepTamper)
-    this.syncOpenCheck(handler)
-    return true
-  }
-
-  private scheduleRefresh(handler: Handler, statusOnly = false): void {
-    const pending = this.pendingRefresh.get(handler.id)
-    if (pending) {
-      pending.statusOnly &&= statusOnly
+  private scheduleRefresh(handler: Handler): void {
+    if (this.pendingRefresh.has(handler.id)) {
       return
     }
     const timer = setTimeout(async () => {
-      const statusOnly = this.pendingRefresh.get(handler.id)?.statusOnly
       this.pendingRefresh.delete(handler.id)
-      // A status frame is not worth a sign-in; leave that to keep-alive and the full refresh.
-      if (!this.client || (statusOnly && !this.client.isLoggedIn)) {
+      if (!this.client) {
         return
       }
       try {
-        let read: DeviceRead | undefined
-        const onReadStart = () => {
-          read = this.beginRead(handler)
-        }
+        const reads = new Map<string, DeviceRead>()
+        const onReadStart = () => this.recordReads(reads, [handler.id])
         const device = handler instanceof PartitionAccessory
           ? await this.client.getPartition(handler.id, onReadStart)
-          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart, !statusOnly)
+          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
-          this.applyRead(handler, device, read, statusOnly)
+          this.applyRead(handler, device, reads.get(handler.id))
         }
       } catch (error) {
-        this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)
+        this.log.warn(`Could not refresh a device: ${safeRequestErrorDetail(error) ?? 'unexpected error'}`)
       }
     }, SINGLE_DEVICE_REFRESH_DELAY_MS)
     timer.unref()
-    this.pendingRefresh.set(handler.id, { timer, statusOnly })
+    this.pendingRefresh.set(handler.id, timer)
   }
 
   private scheduleReconcile(delayMs: number): void {

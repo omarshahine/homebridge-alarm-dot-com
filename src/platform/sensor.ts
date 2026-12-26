@@ -8,6 +8,9 @@ import { SensorState } from '../api/types.js'
 import { PLUGIN_VERSION } from '../settings.js'
 import { carbonMonoxideDetected, contactSensorState, isInconclusiveContactState, leakDetected, motionDetected, smokeDetected } from './mapping.js'
 
+/** REST can lag behind live events, so a read this soon after an event cannot reverse it. */
+export const LIVE_EVENT_GRACE_MS = 20_000
+
 const MODEL: Record<SensorServiceKind, string> = {
   contact: 'Contact Sensor',
   motion: 'Motion Sensor',
@@ -25,6 +28,9 @@ export class SensorAccessory {
   private stateRevision = 0
   private bypassRevision = 0
   private tamperRevision = 0
+  private stateEventAt = Number.NEGATIVE_INFINITY
+  private stateReadAt = Number.NEGATIVE_INFINITY
+  private stateHeld = false
 
   constructor(private readonly deps: AccessoryContext, private readonly accessory: AccessoryLike, sensor: Sensor, readonly kind: SensorServiceKind) {
     this.id = sensor.id
@@ -65,14 +71,43 @@ export class SensorAccessory {
     return this.eventRevision
   }
 
-  update(sensor: Sensor, readRevision = this.liveRevision, keepTamper = false): void {
-    // Merge REST fields with any live fields updated since the read began. An open
-    // contact also stays open until a read says that it closed.
-    const keepState = this.stateRevision > readRevision
-      || (this.kind === 'contact' && this.current.state === SensorState.Open && isInconclusiveContactState(sensor.state))
+  /** True while a contact is open, or while a REST read disagreed with a recent live event. */
+  get needsCheck(): boolean {
+    return this.kind === 'contact' && (this.current.state === SensorState.Open || this.stateHeld)
+  }
+
+  /** Apply only the contact position from a REST read. Returns whether HomeKit changed. */
+  confirmState(state: SensorState, readRevision: number, readStartedAt: number): boolean {
+    const before = contactSensorState(this.current.state)
+    this.current = { ...this.current, state: this.mergeState(state, readRevision, readStartedAt) }
+    this.applyState(this.current.state)
+    return contactSensorState(this.current.state) !== before
+  }
+
+  private mergeState(state: SensorState, readRevision: number, readStartedAt?: number): SensorState {
+    const current = this.current.state
+    if (this.stateRevision > readRevision) {
+      return current
+    }
+    if (this.kind !== 'contact' || readStartedAt === undefined) {
+      return state
+    }
+    if (readStartedAt < this.stateReadAt) {
+      return current
+    }
+    this.stateReadAt = readStartedAt
+    if (current === SensorState.Open && isInconclusiveContactState(state)) {
+      return current
+    }
+    this.stateHeld = state !== current && readStartedAt - this.stateEventAt < LIVE_EVENT_GRACE_MS
+    return this.stateHeld ? current : state
+  }
+
+  update(sensor: Sensor, readRevision = this.liveRevision, readStartedAt?: number): void {
+    // Merge REST fields with any live fields updated since the read began.
     sensor = {
       ...sensor,
-      state: keepState ? this.current.state : sensor.state,
+      state: this.mergeState(sensor.state, readRevision, readStartedAt),
       isBypassed: this.bypassRevision > readRevision ? this.current.isBypassed : sensor.isBypassed,
     }
     const { Service, Characteristic } = this.deps.hap
@@ -80,7 +115,7 @@ export class SensorAccessory {
     this.applyState(sensor.state)
     this.service.updateCharacteristic(Characteristic.StatusLowBattery, sensor.lowBattery ? 1 : 0)
     this.service.updateCharacteristic(Characteristic.StatusActive, !sensor.isBypassed)
-    if (!keepTamper && this.tamperRevision <= readRevision) {
+    if (this.tamperRevision <= readRevision) {
       this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.NOT_TAMPERED)
     }
     this.setFault(sensor.isMalfunctioning)
@@ -96,6 +131,8 @@ export class SensorAccessory {
     const { Characteristic } = this.deps.hap
     if (event.sensorState !== undefined) {
       this.stateRevision = ++this.eventRevision
+      this.stateEventAt = Date.now()
+      this.stateHeld = false
       this.update({ ...this.current, state: event.sensorState })
     }
     if (event.bypassed !== undefined) {

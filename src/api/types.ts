@@ -157,8 +157,7 @@ export interface DeviceSnapshot {
 
 export interface DeviceEvent {
   deviceId: string
-  /** Absent on status frames, which only say that the device changed. */
-  eventType?: number
+  eventType: number
   partitionState?: PartitionState
   alarm?: 'triggered' | 'pending' | 'cancelled'
   sensorState?: SensorState

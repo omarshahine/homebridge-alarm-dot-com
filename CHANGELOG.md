@@ -11,8 +11,9 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ### Fixed
 
-- A contact sensor no longer stays open in HomeKit when its close event is lost. The plugin reads an open contact sensor again after 30 seconds, then with growing pauses up to 30 minutes until it closes.
-- Alarm.com status messages that have no event code now refresh the sensor instead of being dropped. Motion sensors are excluded.
+- A contact sensor no longer stays open in HomeKit when its close event is lost. While a contact is open, the plugin reads all contact sensors with one request after 30 seconds, then with growing pauses up to 30 minutes. It pauses for at least 5 minutes after an error.
+- A refresh shortly after a live event of a contact sensor no longer reverses that event.
+- Device IDs no longer appear in request logs, refresh warnings and events of unknown devices.
 - Live updates move on from unanswered TCP connections within a bounded reconnect attempt. WebSocket upgrade failures retain their diagnostic codes and respect server retry delays for HTTP 403 and 429 responses.
 - Polling starts during extended WebSocket retry delays or when live updates remain unavailable for a polling interval.
 
