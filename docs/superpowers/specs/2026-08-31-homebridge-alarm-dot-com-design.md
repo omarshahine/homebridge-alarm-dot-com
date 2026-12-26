@@ -113,7 +113,7 @@ Sensor deviceType: 1 Contact, 2 Motion, 5 Smoke, 6 CO, 8 Heat or Freeze (sources
 - An event for an unknown device schedules a full refresh after 30 s. An event with no usable state schedules a single-device REST fetch debounced by 2 s.
 - Status frames (`NewState` instead of `EventType`) are ignored.
 - While at least one contact is open (by event or REST), one shared check reads all contacts in one batched GET (50 IDs per request) after 30 s, then with doubling pauses up to 30 min. A newly opened contact brings the next check forward to at most 30 s; a repeated open event changes nothing. After any failed check, including 401, 429 and 5xx, no check runs for 5 min, doubling to 30 min. Checks never sign in and are paused while polling.
-- A REST read that starts less than 20 s after a live event of the same contact cannot reverse that event; the next check decides. Unknown, OpenedClosed and Issue do not close an open contact.
+- A REST read that starts less than 20 s after a live event of the same contact cannot reverse that event; the next check decides. Reads apply in the order in which they started. When a read and not a live event closes a contact, the check goes on until a read at least 60 s later confirms it. Unknown, OpenedClosed and Issue do not close an open contact.
 - Reconnect backoff 5 s doubling to 5 min with jitter. Close code 1008 means the token was rejected: fetch a new token first. A 401/403 on the token request goes through the normal re-login path. After every reconnect do a full REST reconcile.
 - After 5 consecutive socket failures, fall back to REST polling at `pollIntervalSeconds` and retry the socket every 5 min.
 - Independent of socket health, a full REST reconcile runs every `reconcileIntervalMinutes`.

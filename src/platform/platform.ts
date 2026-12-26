@@ -5,6 +5,7 @@ import type { DeviceEvent, DeviceSnapshot, Logger, Partition, Sensor } from '../
 import type { WebSocketConstructor } from '../api/websocket.js'
 import type { PluginConfig } from './config.js'
 import type { PlannedDevice } from './registry.js'
+import type { RestRead } from './sensor.js'
 
 import { hostname } from 'node:os'
 
@@ -16,7 +17,7 @@ import { PLATFORM_NAME, PLUGIN_NAME, USER_AGENT } from '../settings.js'
 import { parseConfig } from './config.js'
 import { PartitionAccessory } from './partition.js'
 import { planAccessories } from './registry.js'
-import { SensorAccessory } from './sensor.js'
+import { CLOSE_CONFIRMATION_MS, SensorAccessory } from './sensor.js'
 
 export interface PlatformDeps {
   fetch?: FetchLike
@@ -34,10 +35,9 @@ export const CONTACT_CHECK_MAX_DELAY_MS = 30 * 60_000
 
 type Handler = PartitionAccessory | SensorAccessory
 
-interface DeviceRead {
+interface DeviceRead extends RestRead {
   handler: Handler
   revision: number
-  startedAt: number
 }
 
 export class AlarmDotComPlatform implements DynamicPlatformPlugin {
@@ -54,7 +54,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private readonly pendingRefresh = new Map<string, NodeJS.Timeout>()
   private readonly loggedSkips = new Set<string>()
   private readonly loggedEventTypes = new Set<number>()
-  private readonly openContacts = new Set<SensorAccessory>()
+  /** Contacts that need the shared check, and whether each one only waits for a second read of its close. */
+  private readonly openContacts = new Map<SensorAccessory, boolean>()
+  private readCount = 0
   private checkTimer?: NodeJS.Timeout
   private checkDueAt = 0
   private checkDelayMs = CONTACT_CHECK_FIRST_DELAY_MS
@@ -340,10 +342,11 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   }
 
   private recordReads(reads: Map<string, DeviceRead>, ids: readonly string[]): void {
+    const order = ++this.readCount
     for (const id of ids) {
       const handler = this.handlers.get(id)
       if (handler) {
-        reads.set(id, { handler, revision: handler.liveRevision, startedAt: Date.now() })
+        reads.set(id, { handler, revision: handler.liveRevision, order, startedAt: Date.now() })
       }
     }
   }
@@ -353,13 +356,14 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       handler.update(device as Partition, read?.revision ?? 0)
       return
     }
-    handler.update(device as Sensor, read?.revision ?? 0, read?.startedAt)
+    handler.update(device as Sensor, read?.revision ?? 0, read)
     this.trackContact(handler)
   }
 
   /**
    * A close event can get lost. While at least one contact is open, one shared check
-   * reads all contacts, with a pause that doubles after each read.
+   * reads all contacts, with a pause that doubles after each read. A contact that REST
+   * closed gets one more read, because Alarm.com can give an old answer.
    */
   private trackContact(handler: Handler): void {
     if (!(handler instanceof SensorAccessory) || !handler.needsCheck) {
@@ -367,11 +371,12 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     // A repeated open event must not change the schedule.
-    if (this.openContacts.has(handler)) {
+    const unconfirmed = handler.closeUnconfirmed
+    if (this.openContacts.get(handler) === unconfirmed) {
       return
     }
-    this.openContacts.add(handler)
-    this.checkDelayMs = CONTACT_CHECK_FIRST_DELAY_MS
+    this.openContacts.set(handler, unconfirmed)
+    this.checkDelayMs = unconfirmed ? Math.min(this.checkDelayMs, CLOSE_CONFIRMATION_MS) : CONTACT_CHECK_FIRST_DELAY_MS
     if (!this.checking) {
       this.scheduleContactCheck()
     }
@@ -428,7 +433,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         const read = reads.get(sensor.id)
         const handler = this.handlers.get(sensor.id)
         if (read && handler instanceof SensorAccessory && handler === read.handler) {
-          corrected += handler.confirmState(sensor.state, read.revision, read.startedAt) ? 1 : 0
+          corrected += handler.confirmState(sensor.state, read.revision, read) ? 1 : 0
           this.trackContact(handler)
         }
       }

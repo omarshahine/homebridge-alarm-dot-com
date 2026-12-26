@@ -466,7 +466,7 @@ describe('alarmDotComPlatform', () => {
       }
     }
 
-    it('corrects a lost close event and then stops', async () => {
+    it('corrects a lost close event, reads once more, and then stops', async () => {
       const { platform, send, contact, reads, log } = await bootDoors()
       send(15)
       await vi.advanceTimersByTimeAsync(29_999)
@@ -475,8 +475,12 @@ describe('alarmDotComPlatform', () => {
       await vi.advanceTimersByTimeAsync(1)
       expect(contact()).toBe(0)
       expect(log.info).toHaveBeenCalledWith('Corrected 1 contact sensor after a missed live event')
-      await vi.advanceTimersByTimeAsync(23 * 3_600_000)
+      await vi.advanceTimersByTimeAsync(59_999)
       expect(reads()).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads()).toBe(2)
+      await vi.advanceTimersByTimeAsync(23 * 3_600_000)
+      expect(reads()).toBe(2)
       platform.shutdown()
     })
 
@@ -644,6 +648,56 @@ describe('alarmDotComPlatform', () => {
       expect(contact(ids[1])).toBe(0)
       await vi.advanceTimersByTimeAsync(30_000)
       expect(contact()).toBe(0)
+      platform.shutdown()
+    })
+
+    it('corrects an old closed answer one minute later, also after long pauses', async () => {
+      const { platform, route, reply, send, contact, reads } = await bootDoors()
+      route.reply = reply({ [DOOR]: OPEN })
+      send(15)
+      await vi.advanceTimersByTimeAsync(4 * 3_600_000)
+      route.reply = reply()
+      // A full refresh gets the old answer; another one soon after does not confirm it.
+      await platform.reconcile()
+      expect(contact()).toBe(0)
+      await vi.advanceTimersByTimeAsync(5_000)
+      await platform.reconcile()
+      route.reply = reply({ [DOOR]: OPEN })
+      const before = reads()
+      await vi.advanceTimersByTimeAsync(55_000)
+      expect(reads()).toBe(before + 1)
+      expect(contact()).toBe(1)
+      platform.shutdown()
+    })
+
+    it('needs no second read when a live event confirms the close', async () => {
+      const { platform, send, contact, reads } = await bootDoors()
+      send(15)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(contact()).toBe(0)
+      send(0)
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      expect(reads()).toBe(1)
+      platform.shutdown()
+    })
+
+    it('orders two reads that start in the same millisecond', async () => {
+      const { platform, route, reply, send, contact, reads } = await bootDoors()
+      send(15)
+      await vi.advanceTimersByTimeAsync(25_000)
+      const older = Promise.withResolvers<{ json: unknown }>()
+      route.reply = () => older.promise
+      const now = Date.now()
+      const refresh = platform.reconcile()
+      await vi.advanceTimersByTimeAsync(0)
+      route.reply = reply({ [DOOR]: OPEN })
+      await (platform as any).checkContacts()
+      expect(reads()).toBe(1)
+      older.resolve(reply())
+      await refresh
+      expect(Date.now()).toBe(now)
+      expect(reads()).toBe(2)
+      expect(contact()).toBe(1)
       platform.shutdown()
     })
 
