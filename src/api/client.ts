@@ -300,24 +300,25 @@ export class AlarmDotComClient extends EventEmitter {
     }
   }
 
-  async getPartition(id: string, onReadStart?: () => void): Promise<Partition> {
-    const res = await this.readDevices(`partitions/${id}`, onReadStart)
+  async getPartition(id: string, onReadStart?: () => void, signInOnExpiry = true): Promise<Partition> {
+    const res = await this.readDevices(`partitions/${id}`, onReadStart, signInOnExpiry)
     const [resource] = resourcesOf(res.body)
     return parsePartition(resource)
   }
 
-  async getSensor(id: string, kind: SensorKind, onReadStart?: () => void): Promise<Sensor> {
+  async getSensor(id: string, kind: SensorKind, onReadStart?: () => void, signInOnExpiry = true): Promise<Sensor> {
     const collection = kind === 'water' ? 'waterSensors' : 'sensors'
-    const res = await this.readDevices(`${collection}/${id}`, onReadStart)
+    const res = await this.readDevices(`${collection}/${id}`, onReadStart, signInOnExpiry)
     const [resource] = resourcesOf(res.body)
     return parseSensor(resource, kind)
   }
 
-  private readDevices(path: string, onReadStart?: () => void) {
-    return this.withSession(() => {
+  private readDevices(path: string, onReadStart?: () => void, signInOnExpiry = true) {
+    const read = () => {
       onReadStart?.()
       return this.http.request(`${DEVICES_PATH}/${path}`)
-    })
+    }
+    return signInOnExpiry ? this.withSession(read) : read()
   }
 
   private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<JsonApiResource[]> {

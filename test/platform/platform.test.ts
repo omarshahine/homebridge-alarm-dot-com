@@ -671,6 +671,35 @@ describe('alarmDotComPlatform', () => {
       platform.shutdown()
     })
 
+    it('does not sign in when the server rejects the session of a background read', async () => {
+      const { platform, socket, route, reply, send, contact, reads, calls } = await bootDoor()
+      const logins = () => calls.filter(c => c.method === 'POST' && c.url.pathname === LOGIN_PATH).length
+      const before = logins()
+      route.reply = { status: 401 }
+      send(15)
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 0, FlagMask: 1 })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(reads()).toBe(2)
+      expect(logins()).toBe(before)
+      route.reply = reply(CLOSED)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(contact()).toBe(0)
+      platform.shutdown()
+    })
+
+    it('applies the other fields of a read that is still open', async () => {
+      const { platform, registered, route, send, contact } = await bootDoor()
+      const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
+      Object.assign(sensor.attributes, { state: OPEN, lowBattery: true })
+      route.reply = { json: { data: sensor } }
+      send(15)
+      await vi.advanceTimersByTimeAsync(30_000)
+      const service = registered.find(a => a.displayName === 'Front Door')!.getService(hap.Service.ContactSensor)!
+      expect(contact()).toBe(1)
+      expect(value(service, hap.Characteristic.StatusLowBattery)).toBe(1)
+      platform.shutdown()
+    })
+
     it('logs an unknown event code once without device details', async () => {
       const { platform, send, log } = await bootDoor()
       for (const code of [777, 777, 100, 15, 0]) {

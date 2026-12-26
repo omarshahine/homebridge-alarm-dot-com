@@ -417,8 +417,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       this.stopOpenCheck(handler)
       return
     }
-    // Polling already reads every device. Without a session, a read would submit the
-    // password again; leave that to the full refresh so checks cannot lock the account.
+    // Polling already reads every device. Checks never sign in, so they cannot lock the
+    // account; keep-alive and the full refresh renew the session.
     if (this.pollTimer || !this.client.isLoggedIn) {
       this.scheduleOpenCheck(handler, check)
       return
@@ -427,14 +427,16 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       let read: DeviceRead | undefined
       const sensor = await this.client.getSensor(handler.id, handler.sensorKind, () => {
         read = this.beginRead(handler)
-      })
+      }, false)
       // A newer event, a shutdown, or a removed device makes this read obsolete.
       if (this.openChecks.get(handler) !== check || this.handlers.get(handler.id) !== handler) {
         return
       }
       if (sensor.state === SensorState.Open) {
-        // Nothing to update, but an older read must not override this one.
-        this.acceptRead(handler, read)
+        // Sensor reads have no tamper field; only a close or a full refresh clears it.
+        if (this.acceptRead(handler, read)) {
+          handler.update(sensor, read?.revision, true)
+        }
       } else if (!isInconclusiveContactState(sensor.state) && this.applyRead(handler, sensor, read)) {
         if (handler.sensor.state !== SensorState.Open) {
           this.log.info(`Corrected a contact sensor that closed without a usable live event (last event code: ${check.lastEventType ?? 'none'})`)
@@ -483,8 +485,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     const timer = setTimeout(async () => {
       const skipSignIn = this.pendingRefresh.get(handler.id)?.statusOnly
       this.pendingRefresh.delete(handler.id)
-      // Without a session a read would submit the password again. For a status
-      // frame, leave that to the full refresh.
+      // A status frame is not worth a sign-in; leave that to keep-alive and the full refresh.
       if (!this.client || (skipSignIn && !this.client.isLoggedIn)) {
         return
       }
@@ -494,8 +495,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
           read = this.beginRead(handler)
         }
         const device = handler instanceof PartitionAccessory
-          ? await this.client.getPartition(handler.id, onReadStart)
-          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
+          ? await this.client.getPartition(handler.id, onReadStart, !skipSignIn)
+          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart, !skipSignIn)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
           this.applyRead(handler, device, read)
         }

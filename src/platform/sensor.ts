@@ -65,7 +65,7 @@ export class SensorAccessory {
     return this.eventRevision
   }
 
-  update(sensor: Sensor, readRevision = this.liveRevision): void {
+  update(sensor: Sensor, readRevision = this.liveRevision, keepTamper = false): void {
     // Merge REST fields with any live fields updated since the read began. An open
     // contact also stays open until a read says that it closed.
     const keepState = this.stateRevision > readRevision
@@ -80,7 +80,7 @@ export class SensorAccessory {
     this.applyState(sensor.state)
     this.service.updateCharacteristic(Characteristic.StatusLowBattery, sensor.lowBattery ? 1 : 0)
     this.service.updateCharacteristic(Characteristic.StatusActive, !sensor.isBypassed)
-    if (this.tamperRevision <= readRevision) {
+    if (!keepTamper && this.tamperRevision <= readRevision) {
       this.service.updateCharacteristic(Characteristic.StatusTampered, Characteristic.StatusTampered.NOT_TAMPERED)
     }
     this.setFault(sensor.isMalfunctioning)
