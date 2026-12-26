@@ -300,8 +300,8 @@ export class AlarmDotComClient extends EventEmitter {
     }
   }
 
-  async getPartition(id: string, onReadStart?: () => void, signInOnExpiry = true): Promise<Partition> {
-    const res = await this.readDevices(`partitions/${id}`, onReadStart, signInOnExpiry)
+  async getPartition(id: string, onReadStart?: () => void): Promise<Partition> {
+    const res = await this.readDevices(`partitions/${id}`, onReadStart)
     const [resource] = resourcesOf(res.body)
     return parsePartition(resource)
   }

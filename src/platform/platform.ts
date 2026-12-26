@@ -65,7 +65,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private pollTimer?: NodeJS.Timeout
   private pendingReconcile?: NodeJS.Timeout
   private readonly pendingRefresh = new Map<string, PendingRefresh>()
-  private readonly appliedReads = new WeakMap<Handler, number>()
+  private readonly appliedReads = new WeakMap<SensorAccessory, number>()
   private readCount = 0
   private readonly openChecks = new Map<SensorAccessory, OpenCheck>()
   private readonly loggedSkips = new Set<string>()
@@ -336,9 +336,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private handleEvent(event: DeviceEvent): void {
     const handler = this.handlers.get(event.deviceId)
     if (event.eventType === undefined) {
-      // Status frames can come from any device on the account. Only refresh devices
+      // Status frames can come from any device on the account. Only refresh sensors
       // we expose, and not motion sensors, which change too often to read each time.
-      if (handler && !(handler instanceof SensorAccessory && handler.kind === 'motion')) {
+      if (handler instanceof SensorAccessory && handler.kind !== 'motion') {
         this.scheduleRefresh(handler, true)
       }
       return
@@ -348,7 +348,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       this.log.info(`Alarm.com sent an unknown event code: ${event.eventType}`)
     }
     if (!handler) {
-      this.logger.debug(`Event ${event.eventType} for unknown device ${event.deviceId}; scheduling a full refresh`)
+      this.logger.debug(`Event ${event.eventType} for an unknown device; scheduling a full refresh`)
       this.scheduleReconcile(UNKNOWN_DEVICE_RECONCILE_DELAY_MS)
       return
     }
@@ -452,7 +452,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   }
 
   /** False when a read that started later was already accepted. */
-  private acceptRead(handler: Handler, read?: DeviceRead): boolean {
+  private acceptRead(handler: SensorAccessory, read?: DeviceRead): boolean {
     const order = read?.order ?? 0
     if (order < (this.appliedReads.get(handler) ?? 0)) {
       return false
@@ -463,14 +463,14 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
 
   /** REST has no tamper field, so a read that proves nothing about tamper must keep it. */
   private applyRead(handler: Handler, device: unknown, read?: DeviceRead, keepTamper = false): boolean {
+    if (handler instanceof PartitionAccessory) {
+      handler.update(device as Partition, read?.revision ?? 0)
+      return true
+    }
     if (!this.acceptRead(handler, read)) {
       return false
     }
-    if (handler instanceof SensorAccessory) {
-      handler.update(device as Sensor, read?.revision ?? 0, keepTamper)
-    } else {
-      handler.update(device as Partition, read?.revision ?? 0)
-    }
+    handler.update(device as Sensor, read?.revision ?? 0, keepTamper)
     this.syncOpenCheck(handler)
     return true
   }
@@ -494,7 +494,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
           read = this.beginRead(handler)
         }
         const device = handler instanceof PartitionAccessory
-          ? await this.client.getPartition(handler.id, onReadStart, !statusOnly)
+          ? await this.client.getPartition(handler.id, onReadStart)
           : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart, !statusOnly)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
           this.applyRead(handler, device, read, statusOnly)

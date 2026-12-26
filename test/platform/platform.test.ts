@@ -713,6 +713,55 @@ describe('alarmDotComPlatform', () => {
       platform.shutdown()
     })
 
+    it('does not read the panel on a status frame during command recovery', async () => {
+      const { platform, routes, registered, socket, calls } = await bootDoor()
+      const panelPath = '/web/api/devices/partitions/103238342-1'
+      const recovery = Promise.withResolvers<{ json: unknown }>()
+      const partitions = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('partitions.json')
+      let panelReads = 0
+      routes.push(
+        { method: 'POST', path: `${panelPath}/armAway`, reply: () => {
+          throw new DOMException('timeout', 'TimeoutError')
+        } },
+        { method: 'GET', path: panelPath, reply: () => ++panelReads === 1 ? recovery.promise : { json: partitions } },
+      )
+      const service = registered.find(a => a.displayName === 'Home')!.getService(hap.Service.SecuritySystem)!
+      await service.getCharacteristic(hap.Characteristic.SecuritySystemTargetState).handleSetRequest(hap.Characteristic.SecuritySystemTargetState.AWAY_ARM)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(panelReads).toBe(1)
+      const before = calls.length
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 1, NewState: 1, FlagMask: 1 })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(panelReads).toBe(1)
+      expect(calls).toHaveLength(before)
+      recovery.resolve({ json: partitions })
+      await vi.advanceTimersByTimeAsync(0)
+      platform.shutdown()
+    })
+
+    it('makes 20 reads for a contact that stays open for 8 hours', async () => {
+      const { platform, route, reply, send, reads } = await bootDoor()
+      route.reply = reply(OPEN)
+      send(15)
+      await vi.advanceTimersByTimeAsync(8 * 3_600_000)
+      expect(reads()).toBe(20)
+      platform.shutdown()
+    })
+
+    it('logs no device ID for an event of an unknown device', async () => {
+      const { platform, send, log } = await boot({ logLevel: 'debug' }).then(booted => ({
+        ...booted,
+        send: (eventType: number) => FakeSocket.instances[0].serverMessage({ EventDateUtc: 'x', UnitId: 555000111, DeviceId: 77, EventType: eventType, EventValue: 0 }),
+      }))
+      FakeSocket.instances[0].serverOpen()
+      send(777)
+      send(15)
+      const lines = [log.debug, log.info, log.warn, log.error].flatMap(fn => (fn as any).mock.calls.flat()).join('\n')
+      expect(lines).toContain('for an unknown device')
+      expect(lines).not.toContain('555000111')
+      platform.shutdown()
+    })
+
     it('logs an unknown event code once without device details', async () => {
       const { platform, send, log } = await bootDoor()
       for (const code of [777, 777, 100, 15, 0]) {
