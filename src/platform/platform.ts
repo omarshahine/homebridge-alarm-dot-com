@@ -1,7 +1,7 @@
 import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig } from 'homebridge'
 
 import type { FetchLike } from '../api/http.js'
-import type { DeviceEvent, DeviceSnapshot, Logger } from '../api/types.js'
+import type { DeviceEvent, DeviceSnapshot, Logger, Partition, Sensor } from '../api/types.js'
 import type { WebSocketConstructor } from '../api/websocket.js'
 import type { PluginConfig } from './config.js'
 import type { PlannedDevice } from './registry.js'
@@ -432,15 +432,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       if (this.openChecks.get(handler) !== check || this.handlers.get(handler.id) !== handler) {
         return
       }
-      if (sensor.state === SensorState.Open) {
-        // Sensor reads have no tamper field; only a close or a full refresh clears it.
-        if (this.acceptRead(handler, read)) {
-          handler.update(sensor, read?.revision, true)
-        }
-      } else if (!isInconclusiveContactState(sensor.state) && this.applyRead(handler, sensor, read)) {
-        if (handler.sensor.state !== SensorState.Open) {
-          this.log.info(`Corrected a contact sensor that closed without a usable live event (last event code: ${check.lastEventType ?? 'none'})`)
-        }
+      const confirmsClose = sensor.state !== SensorState.Open && !isInconclusiveContactState(sensor.state)
+      if (this.applyRead(handler, sensor, read, !confirmsClose) && confirmsClose) {
+        this.log.info(`Corrected a contact sensor that closed without a usable live event (last event code: ${check.lastEventType ?? 'none'})`)
         return
       }
     } catch (error) {
@@ -467,11 +461,16 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     return true
   }
 
-  private applyRead(handler: Handler, device: unknown, read?: DeviceRead): boolean {
+  /** REST has no tamper field, so a read that proves nothing about tamper must keep it. */
+  private applyRead(handler: Handler, device: unknown, read?: DeviceRead, keepTamper = false): boolean {
     if (!this.acceptRead(handler, read)) {
       return false
     }
-    handler.update(device as never, read?.revision ?? 0)
+    if (handler instanceof SensorAccessory) {
+      handler.update(device as Sensor, read?.revision ?? 0, keepTamper)
+    } else {
+      handler.update(device as Partition, read?.revision ?? 0)
+    }
     this.syncOpenCheck(handler)
     return true
   }
@@ -483,10 +482,10 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     const timer = setTimeout(async () => {
-      const skipSignIn = this.pendingRefresh.get(handler.id)?.statusOnly
+      const statusOnly = this.pendingRefresh.get(handler.id)?.statusOnly
       this.pendingRefresh.delete(handler.id)
       // A status frame is not worth a sign-in; leave that to keep-alive and the full refresh.
-      if (!this.client || (skipSignIn && !this.client.isLoggedIn)) {
+      if (!this.client || (statusOnly && !this.client.isLoggedIn)) {
         return
       }
       try {
@@ -495,10 +494,10 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
           read = this.beginRead(handler)
         }
         const device = handler instanceof PartitionAccessory
-          ? await this.client.getPartition(handler.id, onReadStart, !skipSignIn)
-          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart, !skipSignIn)
+          ? await this.client.getPartition(handler.id, onReadStart, !statusOnly)
+          : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart, !statusOnly)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
-          this.applyRead(handler, device, read)
+          this.applyRead(handler, device, read, statusOnly)
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)

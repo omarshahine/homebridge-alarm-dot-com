@@ -687,16 +687,29 @@ describe('alarmDotComPlatform', () => {
       platform.shutdown()
     })
 
-    it('applies the other fields of a read that is still open', async () => {
+    it.each([2, 10])('applies the other fields of a read that does not confirm a close (state %i)', async (state) => {
       const { platform, registered, route, send, contact } = await bootDoor()
       const sensor = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json').data[0]
-      Object.assign(sensor.attributes, { state: OPEN, lowBattery: true })
+      Object.assign(sensor.attributes, { state, lowBattery: true, isMalfunctioning: true })
       route.reply = { json: { data: sensor } }
       send(15)
       await vi.advanceTimersByTimeAsync(30_000)
       const service = registered.find(a => a.displayName === 'Front Door')!.getService(hap.Service.ContactSensor)!
       expect(contact()).toBe(1)
       expect(value(service, hap.Characteristic.StatusLowBattery)).toBe(1)
+      expect(value(service, hap.Characteristic.StatusFault)).toBe(1)
+      platform.shutdown()
+    })
+
+    it('keeps tamper after a status frame', async () => {
+      const { platform, socket, route, reply, send, tampered, reads } = await bootDoor()
+      route.reply = reply(OPEN)
+      send(15)
+      send(7)
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 1, FlagMask: 1 })
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(reads()).toBe(1)
+      expect(tampered()).toBe(1)
       platform.shutdown()
     })
 
