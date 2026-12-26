@@ -15,6 +15,7 @@ import { SensorState } from '../api/types.js'
 import { EventStream, isKnownEventType } from '../api/websocket.js'
 import { PLATFORM_NAME, PLUGIN_NAME, USER_AGENT } from '../settings.js'
 import { parseConfig } from './config.js'
+import { isInconclusiveContactState } from './mapping.js'
 import { PartitionAccessory } from './partition.js'
 import { planAccessories } from './registry.js'
 import { SensorAccessory } from './sensor.js'
@@ -34,6 +35,18 @@ export const OPEN_CHECK_MAX_DELAY_MS = 30 * 60_000
 
 type Handler = PartitionAccessory | SensorAccessory
 
+/** When a REST read started: relative to live events, and to other REST reads. */
+interface DeviceRead {
+  revision: number
+  order: number
+}
+
+interface PendingRefresh {
+  timer: NodeJS.Timeout
+  /** Requested only by status frames, so not worth a new sign-in. */
+  statusOnly: boolean
+}
+
 interface OpenCheck {
   timer?: NodeJS.Timeout
   delayMs: number
@@ -51,7 +64,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private reconcileTimer?: NodeJS.Timeout
   private pollTimer?: NodeJS.Timeout
   private pendingReconcile?: NodeJS.Timeout
-  private readonly pendingRefresh = new Map<string, NodeJS.Timeout>()
+  private readonly pendingRefresh = new Map<string, PendingRefresh>()
+  private readonly appliedReads = new WeakMap<Handler, number>()
+  private readCount = 0
   private readonly openChecks = new Map<SensorAccessory, OpenCheck>()
   private readonly loggedSkips = new Set<string>()
   private readonly loggedEventTypes = new Set<number>()
@@ -173,7 +188,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     if (this.pendingReconcile) {
       clearTimeout(this.pendingReconcile)
     }
-    for (const timer of this.pendingRefresh.values()) {
+    for (const { timer } of this.pendingRefresh.values()) {
       clearTimeout(timer)
     }
     this.pendingRefresh.clear()
@@ -187,17 +202,17 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
-      const revisions = new Map<Handler, number>()
+      const reads = new Map<Handler, DeviceRead>()
       const snapshot = await this.client.getSnapshot((ids) => {
         for (const id of ids) {
           const handler = this.handlers.get(id)
           if (handler) {
-            revisions.set(handler, handler.liveRevision)
+            reads.set(handler, this.beginRead(handler))
           }
         }
       })
       if (!this.stopped) {
-        this.applySnapshot(snapshot, revisions)
+        this.applySnapshot(snapshot, reads)
       }
     } catch (error) {
       this.log.error(`Could not refresh Alarm.com devices: ${describeError(error)}`)
@@ -247,7 +262,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     return undefined
   }
 
-  private applySnapshot(snapshot: DeviceSnapshot, revisions: ReadonlyMap<Handler, number>): void {
+  private applySnapshot(snapshot: DeviceSnapshot, reads: ReadonlyMap<Handler, DeviceRead>): void {
     if (!this.config) {
       return
     }
@@ -299,8 +314,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     for (const device of plan.keep) {
       const handler = this.handlers.get(device.id)
       if (handler) {
-        handler.update(device.device as never, revisions.get(handler) ?? 0)
-        this.syncOpenCheck(handler)
+        this.applyRead(handler, device.device, reads.get(handler))
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -324,9 +338,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     if (event.eventType === undefined) {
       // Status frames can come from any device on the account. Only refresh devices
       // we expose, and not motion sensors, which change too often to read each time.
-      // Without a session a read would submit the password again; leave that to the full refresh.
-      if (handler && this.client?.isLoggedIn && !(handler instanceof SensorAccessory && handler.kind === 'motion')) {
-        this.scheduleRefresh(handler)
+      if (handler && !(handler instanceof SensorAccessory && handler.kind === 'motion')) {
+        this.scheduleRefresh(handler, true)
       }
       return
     }
@@ -411,20 +424,19 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
-      let revision: number | undefined
+      let read: DeviceRead | undefined
       const sensor = await this.client.getSensor(handler.id, handler.sensorKind, () => {
-        revision = handler.liveRevision
+        read = this.beginRead(handler)
       })
       // A newer event, a shutdown, or a removed device makes this read obsolete.
       if (this.openChecks.get(handler) !== check || this.handlers.get(handler.id) !== handler) {
         return
       }
-      // Any other state is not proof that the contact closed, so keep checking.
-      if (sensor.state === SensorState.Closed) {
-        const wasOpen = handler.sensor.state === SensorState.Open
-        handler.update(sensor, revision)
-        this.stopOpenCheck(handler)
-        if (wasOpen) {
+      if (sensor.state === SensorState.Open) {
+        // Nothing to update, but an older read must not override this one.
+        this.acceptRead(handler, read)
+      } else if (!isInconclusiveContactState(sensor.state) && this.applyRead(handler, sensor, read)) {
+        if (handler.sensor.state !== SensorState.Open) {
           this.log.info(`Corrected a contact sensor that closed without a usable live event (last event code: ${check.lastEventType ?? 'none'})`)
         }
         return
@@ -439,33 +451,60 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     this.scheduleOpenCheck(handler, check)
   }
 
-  private scheduleRefresh(handler: Handler): void {
-    if (this.pendingRefresh.has(handler.id)) {
+  private beginRead(handler: Handler): DeviceRead {
+    return { revision: handler.liveRevision, order: ++this.readCount }
+  }
+
+  /** False when a read that started later was already accepted. */
+  private acceptRead(handler: Handler, read?: DeviceRead): boolean {
+    const order = read?.order ?? 0
+    if (order < (this.appliedReads.get(handler) ?? 0)) {
+      return false
+    }
+    this.appliedReads.set(handler, order)
+    return true
+  }
+
+  private applyRead(handler: Handler, device: unknown, read?: DeviceRead): boolean {
+    if (!this.acceptRead(handler, read)) {
+      return false
+    }
+    handler.update(device as never, read?.revision ?? 0)
+    this.syncOpenCheck(handler)
+    return true
+  }
+
+  private scheduleRefresh(handler: Handler, statusOnly = false): void {
+    const pending = this.pendingRefresh.get(handler.id)
+    if (pending) {
+      pending.statusOnly &&= statusOnly
       return
     }
     const timer = setTimeout(async () => {
+      const skipSignIn = this.pendingRefresh.get(handler.id)?.statusOnly
       this.pendingRefresh.delete(handler.id)
-      if (!this.client) {
+      // Without a session a read would submit the password again. For a status
+      // frame, leave that to the full refresh.
+      if (!this.client || (skipSignIn && !this.client.isLoggedIn)) {
         return
       }
       try {
-        let revision: number | undefined
+        let read: DeviceRead | undefined
         const onReadStart = () => {
-          revision = handler.liveRevision
+          read = this.beginRead(handler)
         }
         const device = handler instanceof PartitionAccessory
           ? await this.client.getPartition(handler.id, onReadStart)
           : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
-          handler.update(device as never, revision)
-          this.syncOpenCheck(handler)
+          this.applyRead(handler, device, read)
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)
       }
     }, SINGLE_DEVICE_REFRESH_DELAY_MS)
     timer.unref()
-    this.pendingRefresh.set(handler.id, timer)
+    this.pendingRefresh.set(handler.id, { timer, statusOnly })
   }
 
   private scheduleReconcile(delayMs: number): void {

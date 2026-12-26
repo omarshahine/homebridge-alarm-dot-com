@@ -524,9 +524,10 @@ describe('alarmDotComPlatform', () => {
       const client = (platform as any).client
       send(15)
       client.stopSessionUpkeep()
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 0, FlagMask: 1 })
+      await vi.advanceTimersByTimeAsync(1_000)
       client.loggedIn = false
       const before = calls.length
-      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 0, FlagMask: 1 })
       await vi.advanceTimersByTimeAsync(600_000)
       expect(calls).toHaveLength(before)
       client.loggedIn = true
@@ -630,6 +631,43 @@ describe('alarmDotComPlatform', () => {
       await vi.advanceTimersByTimeAsync(30_000)
       expect(contact()).toBe(0)
       expect(reads()).toBe(before + 1)
+      platform.shutdown()
+    })
+
+    it.each([0, 9, 10])('stays open and keeps checking after an inconclusive refresh (state %i)', async (state) => {
+      const { platform, routes, route, reply, send, contact } = await bootDoor()
+      send(15)
+      route.reply = reply(state)
+      send(100)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(contact()).toBe(1)
+      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
+      sensors.data[0].attributes.state = state
+      routes.find(r => r.path === '/web/api/devices/sensors')!.reply = { json: sensors }
+      await platform.reconcile()
+      expect(contact()).toBe(1)
+      route.reply = reply(CLOSED)
+      await vi.advanceTimersByTimeAsync(28_000)
+      expect(contact()).toBe(0)
+      platform.shutdown()
+    })
+
+    it('does not let a delayed read override a newer one', async () => {
+      const { platform, routes, route, reply, send, contact } = await bootDoor()
+      const slow = Promise.withResolvers<{ json: unknown }>()
+      route.reply = () => slow.promise
+      send(15)
+      await vi.advanceTimersByTimeAsync(30_000)
+      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
+      sensors.data[0].attributes.state = OPEN
+      routes.find(r => r.path === '/web/api/devices/sensors')!.reply = { json: sensors }
+      await platform.reconcile()
+      slow.resolve(reply(CLOSED))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(contact()).toBe(1)
+      route.reply = reply(CLOSED)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(contact()).toBe(0)
       platform.shutdown()
     })
 

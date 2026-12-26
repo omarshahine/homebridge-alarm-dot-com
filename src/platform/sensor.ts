@@ -4,8 +4,9 @@ import type { DeviceEvent, Sensor, SensorKind } from '../api/types.js'
 import type { AccessoryContext, AccessoryLike } from './accessory-types.js'
 import type { SensorServiceKind } from './mapping.js'
 
+import { SensorState } from '../api/types.js'
 import { PLUGIN_VERSION } from '../settings.js'
-import { carbonMonoxideDetected, contactSensorState, leakDetected, motionDetected, smokeDetected } from './mapping.js'
+import { carbonMonoxideDetected, contactSensorState, isInconclusiveContactState, leakDetected, motionDetected, smokeDetected } from './mapping.js'
 
 const MODEL: Record<SensorServiceKind, string> = {
   contact: 'Contact Sensor',
@@ -65,10 +66,13 @@ export class SensorAccessory {
   }
 
   update(sensor: Sensor, readRevision = this.liveRevision): void {
-    // Merge REST fields with any live fields updated since the read began.
+    // Merge REST fields with any live fields updated since the read began. An open
+    // contact also stays open until a read says that it closed.
+    const keepState = this.stateRevision > readRevision
+      || (this.kind === 'contact' && this.current.state === SensorState.Open && isInconclusiveContactState(sensor.state))
     sensor = {
       ...sensor,
-      state: this.stateRevision > readRevision ? this.current.state : sensor.state,
+      state: keepState ? this.current.state : sensor.state,
       isBypassed: this.bypassRevision > readRevision ? this.current.isBypassed : sensor.isBypassed,
     }
     const { Service, Characteristic } = this.deps.hap

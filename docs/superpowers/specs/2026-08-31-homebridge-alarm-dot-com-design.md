@@ -112,7 +112,7 @@ Sensor deviceType: 1 Contact, 2 Motion, 5 Smoke, 6 CO, 8 Heat or Freeze (sources
 - Handled `EventType` values: partitions 8 Disarmed, 9 ArmedStay, 10 ArmedAway, 113 ArmedNight, 1 Alarm, 62 PendingAlarm, 238 AlarmCancelled; sensors 0 Closed, 15 Opened, 100 OpenedClosed, 13 Bypassed, 35 EndOfBypass, 7 Tamper. Water sensors have no confirmed event codes; any frame for a water sensor triggers the single-device REST fetch below.
 - An event for an unknown device schedules a full refresh after 30 s. An event with no usable state schedules a single-device REST fetch debounced by 2 s.
 - Status frame: `{ EventDateUtc, UnitId, DeviceId, NewState, FlagMask }`, with no `EventType`. The meaning of `NewState` is unconfirmed for sensors, so it schedules the same single-device fetch. Ignored for unknown devices and motion sensors.
-- After a contact opens (by event or REST), a single-device REST fetch runs after 30 s and then with doubling pauses (at most 30 min) until it closes. Paused while polling or without a session.
+- After a contact opens (by event or REST), a single-device REST fetch runs after 30 s and then with doubling pauses (at most 30 min) until it closes. Unknown, OpenedClosed and Issue do not close an open contact. Paused while polling or without a session.
 - Reconnect backoff 5 s doubling to 5 min with jitter. Close code 1008 means the token was rejected: fetch a new token first. A 401/403 on the token request goes through the normal re-login path. After every reconnect do a full REST reconcile.
 - After 5 consecutive socket failures, fall back to REST polling at `pollIntervalSeconds` and retry the socket every 5 min.
 - Independent of socket health, a full REST reconcile runs every `reconcileIntervalMinutes`.
