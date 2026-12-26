@@ -4,7 +4,7 @@ Homebridge plugin for [Alarm.com](https://www.alarm.com) security systems with r
 
 - Sign in once from the Homebridge UI (or a CLI). Enter your one-time code once; the plugin enrols itself as a trusted device and never asks again.
 - One long-lived session. No re-login every few minutes, no login-notification spam, no soft bans.
-- Live updates over Alarm.com's WebSocket, with a slow safety-net refresh.
+- Live updates over Alarm.com's WebSocket, with a slow safety-net refresh and extra checks while a door or window is open.
 - Partitions appear as HomeKit Security Systems (Stay, Away, Night, Off). Contact, motion, glass-break, smoke, CO, and water sensors appear as the matching HomeKit sensors with battery, fault, tamper, and bypass status.
 
 ## Requirements

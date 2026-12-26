@@ -45,6 +45,12 @@ const SENSOR_EVENTS: Record<number, SensorState> = {
 const BYPASS_EVENTS: Record<number, boolean> = { 13: true, 35: false }
 const TAMPER_EVENT = 7
 
+/**
+ * Documented codes that do not give a reliable final state: opened-then-closed,
+ * door left open, and door closed after being left open. They need a REST read.
+ */
+const STATELESS_EVENTS: ReadonlySet<number> = new Set([100, 101, 103])
+
 const CLOSE_CATEGORIES = new Map([
   [1000, 'normal closure'],
   [1001, 'going away'],
@@ -61,6 +67,11 @@ const CLOSE_CATEGORIES = new Map([
 export const MIN_RECONNECT_MS = 5_000
 export const MAX_RECONNECT_MS = 300_000
 
+export function isKnownEventType(eventType: number): boolean {
+  return eventType in PARTITION_EVENTS || eventType in ALARM_EVENTS || eventType in SENSOR_EVENTS
+    || eventType in BYPASS_EVENTS || eventType === TAMPER_EVENT || STATELESS_EVENTS.has(eventType)
+}
+
 /** Turn a raw websocket frame into a DeviceEvent, or undefined for frames we ignore. */
 export function parseFrame(raw: string): DeviceEvent | undefined {
   let frame: Record<string, unknown>
@@ -69,14 +80,17 @@ export function parseFrame(raw: string): DeviceEvent | undefined {
   } catch {
     return undefined
   }
-  if (!frame || typeof frame !== 'object' || typeof frame.EventType !== 'number') {
+  if (!frame || typeof frame !== 'object' || frame.UnitId === undefined || frame.DeviceId === undefined) {
     return undefined
   }
-  if (frame.UnitId === undefined || frame.DeviceId === undefined) {
-    return undefined
+  const deviceId = `${frame.UnitId}-${frame.DeviceId}`
+  if (typeof frame.EventType !== 'number') {
+    // Status frames have NewState instead of EventType. The meaning of NewState
+    // per device type is unconfirmed, so report only that the device changed.
+    return frame.NewState === undefined ? undefined : { deviceId }
   }
   const eventType = frame.EventType
-  const event: DeviceEvent = { deviceId: `${frame.UnitId}-${frame.DeviceId}`, eventType }
+  const event: DeviceEvent = { deviceId, eventType }
   if (eventType in PARTITION_EVENTS) {
     event.partitionState = PARTITION_EVENTS[eventType]
   } else if (eventType in ALARM_EVENTS) {

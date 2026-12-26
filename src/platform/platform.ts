@@ -11,7 +11,8 @@ import { hostname } from 'node:os'
 import { AuthStore } from '../api/auth-store.js'
 import { AlarmDotComClient, describeError } from '../api/client.js'
 import { AccountLockedError, InvalidCredentialsError, MfaSetupRequiredError, OtpRequiredError, safeRequestErrorDetail } from '../api/errors.js'
-import { EventStream } from '../api/websocket.js'
+import { SensorState } from '../api/types.js'
+import { EventStream, isKnownEventType } from '../api/websocket.js'
 import { PLATFORM_NAME, PLUGIN_NAME, USER_AGENT } from '../settings.js'
 import { parseConfig } from './config.js'
 import { PartitionAccessory } from './partition.js'
@@ -28,8 +29,16 @@ export const LOGIN_RETRY_SCHEDULE_MS = [30_000, 60_000, 120_000, 300_000, 600_00
 export const UNKNOWN_DEVICE_RECONCILE_DELAY_MS = 30_000
 export const SINGLE_DEVICE_REFRESH_DELAY_MS = 2_000
 export const RECONCILE_AFTER_DOWNTIME_MS = 30_000
+export const OPEN_CHECK_FIRST_DELAY_MS = 30_000
+export const OPEN_CHECK_MAX_DELAY_MS = 30 * 60_000
 
 type Handler = PartitionAccessory | SensorAccessory
+
+interface OpenCheck {
+  timer?: NodeJS.Timeout
+  delayMs: number
+  lastEventType?: number
+}
 
 export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   readonly handlers = new Map<string, Handler>()
@@ -43,7 +52,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private pollTimer?: NodeJS.Timeout
   private pendingReconcile?: NodeJS.Timeout
   private readonly pendingRefresh = new Map<string, NodeJS.Timeout>()
+  private readonly openChecks = new Map<SensorAccessory, OpenCheck>()
   private readonly loggedSkips = new Set<string>()
+  private readonly loggedEventTypes = new Set<number>()
   private stopped = false
 
   constructor(
@@ -166,6 +177,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       clearTimeout(timer)
     }
     this.pendingRefresh.clear()
+    for (const handler of this.openChecks.keys()) {
+      this.stopOpenCheck(handler)
+    }
   }
 
   async reconcile(): Promise<void> {
@@ -300,6 +314,18 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
 
   private handleEvent(event: DeviceEvent): void {
     const handler = this.handlers.get(event.deviceId)
+    if (event.eventType === undefined) {
+      // Status frames can come from any device on the account. Only refresh devices
+      // we expose, and not motion sensors, which change too often to read each time.
+      if (handler && !(handler instanceof SensorAccessory && handler.kind === 'motion')) {
+        this.scheduleRefresh(handler)
+      }
+      return
+    }
+    if (!isKnownEventType(event.eventType) && !this.loggedEventTypes.has(event.eventType)) {
+      this.loggedEventTypes.add(event.eventType)
+      this.log.info(`Alarm.com sent an unknown event code: ${event.eventType}`)
+    }
     if (!handler) {
       this.logger.debug(`Event ${event.eventType} for unknown device ${event.deviceId}; scheduling a full refresh`)
       this.scheduleReconcile(UNKNOWN_DEVICE_RECONCILE_DELAY_MS)
@@ -313,9 +339,83 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     const carriesState = event.partitionState !== undefined || event.alarm !== undefined || event.sensorState !== undefined || event.bypassed !== undefined || event.tampered
     if (carriesState) {
       handler.applyEvent(event)
+    } else {
+      this.scheduleRefresh(handler)
+    }
+    if (handler instanceof SensorAccessory && handler.kind === 'contact') {
+      if (event.sensorState === SensorState.Open) {
+        this.startOpenCheck(handler)
+      } else if (event.sensorState !== undefined) {
+        this.stopOpenCheck(handler)
+      }
+      const check = this.openChecks.get(handler)
+      if (check) {
+        check.lastEventType = event.eventType
+      }
+    }
+  }
+
+  /**
+   * A close event can get lost, so read an open contact by REST until it closes.
+   * The pause doubles after each read to keep the number of requests small.
+   */
+  private startOpenCheck(handler: SensorAccessory): void {
+    this.stopOpenCheck(handler)
+    const check: OpenCheck = { delayMs: OPEN_CHECK_FIRST_DELAY_MS }
+    this.openChecks.set(handler, check)
+    this.scheduleOpenCheck(handler, check)
+  }
+
+  private stopOpenCheck(handler: SensorAccessory): void {
+    clearTimeout(this.openChecks.get(handler)?.timer)
+    this.openChecks.delete(handler)
+  }
+
+  private scheduleOpenCheck(handler: SensorAccessory, check: OpenCheck): void {
+    check.timer = setTimeout(() => {
+      void this.runOpenCheck(handler, check)
+    }, check.delayMs)
+    check.timer.unref()
+  }
+
+  private async runOpenCheck(handler: SensorAccessory, check: OpenCheck): Promise<void> {
+    // A full refresh may have closed or replaced the sensor in the meantime.
+    if (!this.client || this.handlers.get(handler.id) !== handler || handler.sensor.state !== SensorState.Open) {
+      this.stopOpenCheck(handler)
       return
     }
-    this.scheduleRefresh(handler)
+    // Polling already reads every device. Without a session, a read would submit the
+    // password again; leave that to the full refresh so checks cannot lock the account.
+    if (this.pollTimer || !this.client.isLoggedIn) {
+      this.scheduleOpenCheck(handler, check)
+      return
+    }
+    try {
+      let revision: number | undefined
+      const sensor = await this.client.getSensor(handler.id, handler.sensorKind, () => {
+        revision = handler.liveRevision
+      })
+      // A newer event, a shutdown, or a removed device makes this read obsolete.
+      if (this.openChecks.get(handler) !== check || this.handlers.get(handler.id) !== handler) {
+        return
+      }
+      if (sensor.state !== SensorState.Open && sensor.state !== SensorState.Unknown) {
+        const wasOpen = handler.sensor.state === SensorState.Open
+        handler.update(sensor, revision)
+        this.stopOpenCheck(handler)
+        if (wasOpen) {
+          this.log.info(`Corrected a contact sensor that closed without a usable live event (last event code: ${check.lastEventType ?? 'none'})`)
+        }
+        return
+      }
+    } catch (error) {
+      this.logger.debug(`Could not check an open contact sensor: ${describeError(error)}`)
+      if (this.openChecks.get(handler) !== check) {
+        return
+      }
+    }
+    check.delayMs = Math.min(check.delayMs * 2, OPEN_CHECK_MAX_DELAY_MS)
+    this.scheduleOpenCheck(handler, check)
   }
 
   private scheduleRefresh(handler: Handler): void {
@@ -337,6 +437,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
           : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
           handler.update(device as never, revision)
+          if (handler instanceof SensorAccessory && handler.kind === 'contact' && handler.sensor.state === SensorState.Open && !this.openChecks.has(handler)) {
+            this.startOpenCheck(handler)
+          }
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)
