@@ -274,7 +274,12 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, toRemove)
       for (const accessory of toRemove) {
         this.cached.delete(accessory.UUID)
-        this.handlers.delete(accessory.context.id as string)
+        const id = accessory.context.id as string
+        const handler = this.handlers.get(id)
+        if (handler instanceof SensorAccessory) {
+          this.stopOpenCheck(handler)
+        }
+        this.handlers.delete(id)
       }
     }
 
@@ -295,6 +300,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       const handler = this.handlers.get(device.id)
       if (handler) {
         handler.update(device.device as never, revisions.get(handler) ?? 0)
+        this.syncOpenCheck(handler)
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -310,6 +316,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       ? new PartitionAccessory({ ...context, client: this.client!, armingModes: this.config!.armingModes }, accessory, device.device as never)
       : new SensorAccessory(context, accessory, device.device as never, device.kind)
     this.handlers.set(device.id, handler)
+    this.syncOpenCheck(handler)
   }
 
   private handleEvent(event: DeviceEvent): void {
@@ -317,7 +324,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     if (event.eventType === undefined) {
       // Status frames can come from any device on the account. Only refresh devices
       // we expose, and not motion sensors, which change too often to read each time.
-      if (handler && !(handler instanceof SensorAccessory && handler.kind === 'motion')) {
+      // Without a session a read would submit the password again; leave that to the full refresh.
+      if (handler && this.client?.isLoggedIn && !(handler instanceof SensorAccessory && handler.kind === 'motion')) {
         this.scheduleRefresh(handler)
       }
       return
@@ -366,6 +374,18 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     this.scheduleOpenCheck(handler, check)
   }
 
+  /** After a REST update: check an open contact, and stop when it is not open. */
+  private syncOpenCheck(handler: Handler): void {
+    if (!(handler instanceof SensorAccessory) || handler.kind !== 'contact') {
+      return
+    }
+    if (handler.sensor.state !== SensorState.Open) {
+      this.stopOpenCheck(handler)
+    } else if (!this.openChecks.has(handler)) {
+      this.startOpenCheck(handler)
+    }
+  }
+
   private stopOpenCheck(handler: SensorAccessory): void {
     clearTimeout(this.openChecks.get(handler)?.timer)
     this.openChecks.delete(handler)
@@ -399,7 +419,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       if (this.openChecks.get(handler) !== check || this.handlers.get(handler.id) !== handler) {
         return
       }
-      if (sensor.state !== SensorState.Open && sensor.state !== SensorState.Unknown) {
+      // Any other state is not proof that the contact closed, so keep checking.
+      if (sensor.state === SensorState.Closed) {
         const wasOpen = handler.sensor.state === SensorState.Open
         handler.update(sensor, revision)
         this.stopOpenCheck(handler)
@@ -437,9 +458,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
           : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
           handler.update(device as never, revision)
-          if (handler instanceof SensorAccessory && handler.kind === 'contact' && handler.sensor.state === SensorState.Open && !this.openChecks.has(handler)) {
-            this.startOpenCheck(handler)
-          }
+          this.syncOpenCheck(handler)
         }
       } catch (error) {
         this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)

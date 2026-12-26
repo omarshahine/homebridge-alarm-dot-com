@@ -505,12 +505,12 @@ describe('alarmDotComPlatform', () => {
       platform.shutdown()
     })
 
-    it('keeps checking after a failed or unknown read', async () => {
+    it.each([0, 9, 10])('keeps checking after a failed read and inconclusive state %i', async (state) => {
       const { platform, route, reply, send, contact } = await bootDoor()
       route.reply = { status: 500 }
       send(15)
       await vi.advanceTimersByTimeAsync(30_000)
-      route.reply = reply(0)
+      route.reply = reply(state)
       await vi.advanceTimersByTimeAsync(60_000)
       expect(contact()).toBe(1)
       route.reply = reply(CLOSED)
@@ -520,12 +520,13 @@ describe('alarmDotComPlatform', () => {
     })
 
     it('does not sign in or read while there is no session', async () => {
-      const { platform, send, calls } = await bootDoor()
+      const { platform, socket, send, calls } = await bootDoor()
       const client = (platform as any).client
       send(15)
       client.stopSessionUpkeep()
       client.loggedIn = false
       const before = calls.length
+      socket.serverMessage({ EventDateUtc: 'x', UnitId: 103238342, DeviceId: 2, NewState: 0, FlagMask: 1 })
       await vi.advanceTimersByTimeAsync(600_000)
       expect(calls).toHaveLength(before)
       client.loggedIn = true
@@ -574,6 +575,61 @@ describe('alarmDotComPlatform', () => {
       expect(calls.slice(before).map(c => c.url.pathname)).toEqual([path])
       await vi.advanceTimersByTimeAsync(40_000)
       expect(reconcile).not.toHaveBeenCalled()
+      platform.shutdown()
+    })
+
+    it('checks a contact that a full refresh found open and stops when it is removed', async () => {
+      const { platform, routes, contact, reads } = await bootDoor()
+      const list = routes.find(r => r.path === '/web/api/devices/sensors')!
+      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
+      sensors.data[0].attributes.state = OPEN
+      list.reply = { json: sensors }
+      await platform.reconcile()
+      expect(contact()).toBe(1)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(contact()).toBe(0)
+      expect(reads()).toBe(1)
+
+      await platform.reconcile()
+      expect((platform as any).openChecks.size).toBe(1)
+      list.reply = { json: { data: sensors.data.slice(1) } }
+      await platform.reconcile()
+      expect((platform as any).openChecks.size).toBe(0)
+      platform.shutdown()
+    })
+
+    it('checks a contact that is open at startup', async () => {
+      const routes = routesWithSocket()
+      const sensors = fixture<{ data: Array<{ attributes: Record<string, unknown> }> }>('sensors.json')
+      sensors.data[0].attributes.state = OPEN
+      routes.find(r => r.path === '/web/api/devices/sensors')!.reply = { json: sensors }
+      const { platform, registered } = await boot({}, routes)
+      const service = registered.find(a => a.displayName === 'Front Door')!.getService(hap.Service.ContactSensor)!
+      FakeSocket.instances[0].serverOpen()
+      expect(value(service, hap.Characteristic.ContactSensorState)).toBe(1)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(value(service, hap.Characteristic.ContactSensorState)).toBe(0)
+      platform.shutdown()
+    })
+
+    it('starts again with a short pause when a refresh read closed and then open', async () => {
+      const { platform, route, reply, send, contact, reads } = await bootDoor()
+      route.reply = reply(OPEN)
+      send(15)
+      await vi.advanceTimersByTimeAsync(30_000 + 60_000 + 120_000)
+      route.reply = reply(CLOSED)
+      send(100)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(contact()).toBe(0)
+      route.reply = reply(OPEN)
+      send(100)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(contact()).toBe(1)
+      route.reply = reply(CLOSED)
+      const before = reads()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(contact()).toBe(0)
+      expect(reads()).toBe(before + 1)
       platform.shutdown()
     })
 
