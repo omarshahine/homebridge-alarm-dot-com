@@ -313,20 +313,27 @@ export class AlarmDotComClient extends EventEmitter {
     return parseSensor(resource, kind)
   }
 
-  private readDevices(path: string, onReadStart?: () => void) {
-    return this.withSession(() => {
-      onReadStart?.()
-      return this.http.request(`${DEVICES_PATH}/${path}`)
-    })
+  /** Read sensors in batches. Never signs in: an expired session is an error for the caller. */
+  async getSensors(ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<Sensor[]> {
+    const resources = await this.fetchCollection('sensors', ids, onReadStart, false)
+    return resources.map(r => parseSensor(r, 'sensor'))
   }
 
-  private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void): Promise<JsonApiResource[]> {
+  private readDevices(path: string, onReadStart?: () => void, signInOnExpiry = true) {
+    const read = () => {
+      onReadStart?.()
+      return this.http.request(`${DEVICES_PATH}/${path}`)
+    }
+    return signInOnExpiry ? this.withSession(read) : read()
+  }
+
+  private async fetchCollection(collection: string, ids: string[], onReadStart?: (ids: readonly string[]) => void, signInOnExpiry = true): Promise<JsonApiResource[]> {
     const resources: JsonApiResource[] = []
     for (let i = 0; i < ids.length; i += BATCH_SIZE) {
       const chunk = ids.slice(i, i + BATCH_SIZE)
       const query = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join('&')
       try {
-        const res = await this.readDevices(`${collection}?${query}`, () => onReadStart?.(chunk))
+        const res = await this.readDevices(`${collection}?${query}`, () => onReadStart?.(chunk), signInOnExpiry)
         resources.push(...resourcesOf(res.body))
       } catch (error) {
         if (error instanceof NotAuthorizedError) {

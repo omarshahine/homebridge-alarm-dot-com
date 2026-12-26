@@ -45,6 +45,9 @@ const SENSOR_EVENTS: Record<number, SensorState> = {
 const BYPASS_EVENTS: Record<number, boolean> = { 13: true, 35: false }
 const TAMPER_EVENT = 7
 
+/** Documented codes without a reliable final state: opened-then-closed, door left open, and its restoral. */
+const STATELESS_EVENTS: ReadonlySet<number> = new Set([100, 101, 103])
+
 const CLOSE_CATEGORIES = new Map([
   [1000, 'normal closure'],
   [1001, 'going away'],
@@ -60,6 +63,11 @@ const CLOSE_CATEGORIES = new Map([
 
 export const MIN_RECONNECT_MS = 5_000
 export const MAX_RECONNECT_MS = 300_000
+
+export function isKnownEventType(eventType: number): boolean {
+  return eventType in PARTITION_EVENTS || eventType in ALARM_EVENTS || eventType in SENSOR_EVENTS
+    || eventType in BYPASS_EVENTS || eventType === TAMPER_EVENT || STATELESS_EVENTS.has(eventType)
+}
 
 /** Turn a raw websocket frame into a DeviceEvent, or undefined for frames we ignore. */
 export function parseFrame(raw: string): DeviceEvent | undefined {

@@ -1,22 +1,23 @@
 import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig } from 'homebridge'
 
 import type { FetchLike } from '../api/http.js'
-import type { DeviceEvent, DeviceSnapshot, Logger } from '../api/types.js'
+import type { DeviceEvent, DeviceSnapshot, Logger, Partition, Sensor } from '../api/types.js'
 import type { WebSocketConstructor } from '../api/websocket.js'
 import type { PluginConfig } from './config.js'
 import type { PlannedDevice } from './registry.js'
+import type { RestRead } from './sensor.js'
 
 import { hostname } from 'node:os'
 
 import { AuthStore } from '../api/auth-store.js'
 import { AlarmDotComClient, describeError } from '../api/client.js'
 import { AccountLockedError, InvalidCredentialsError, MfaSetupRequiredError, OtpRequiredError, safeRequestErrorDetail } from '../api/errors.js'
-import { EventStream } from '../api/websocket.js'
+import { EventStream, isKnownEventType } from '../api/websocket.js'
 import { PLATFORM_NAME, PLUGIN_NAME, USER_AGENT } from '../settings.js'
 import { parseConfig } from './config.js'
 import { PartitionAccessory } from './partition.js'
 import { planAccessories } from './registry.js'
-import { SensorAccessory } from './sensor.js'
+import { CLOSE_CONFIRMATION_MS, SensorAccessory } from './sensor.js'
 
 export interface PlatformDeps {
   fetch?: FetchLike
@@ -28,8 +29,16 @@ export const LOGIN_RETRY_SCHEDULE_MS = [30_000, 60_000, 120_000, 300_000, 600_00
 export const UNKNOWN_DEVICE_RECONCILE_DELAY_MS = 30_000
 export const SINGLE_DEVICE_REFRESH_DELAY_MS = 2_000
 export const RECONCILE_AFTER_DOWNTIME_MS = 30_000
+export const CONTACT_CHECK_FIRST_DELAY_MS = 30_000
+export const CONTACT_CHECK_FAILURE_PAUSE_MS = 5 * 60_000
+export const CONTACT_CHECK_MAX_DELAY_MS = 30 * 60_000
 
 type Handler = PartitionAccessory | SensorAccessory
+
+interface DeviceRead extends RestRead {
+  handler: Handler
+  revision: number
+}
 
 export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   readonly handlers = new Map<string, Handler>()
@@ -44,6 +53,16 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
   private pendingReconcile?: NodeJS.Timeout
   private readonly pendingRefresh = new Map<string, NodeJS.Timeout>()
   private readonly loggedSkips = new Set<string>()
+  private readonly loggedEventTypes = new Set<number>()
+  /** Contacts that need the shared check, and whether each one only waits for a second read of its close. */
+  private readonly openContacts = new Map<SensorAccessory, boolean>()
+  private readCount = 0
+  private checkTimer?: NodeJS.Timeout
+  private checkDueAt = 0
+  private checkDelayMs = CONTACT_CHECK_FIRST_DELAY_MS
+  private checkHoldUntil = 0
+  private checkFailures = 0
+  private checking = false
   private stopped = false
 
   constructor(
@@ -166,6 +185,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       clearTimeout(timer)
     }
     this.pendingRefresh.clear()
+    this.openContacts.clear()
+    this.stopContactCheck()
   }
 
   async reconcile(): Promise<void> {
@@ -173,17 +194,10 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       return
     }
     try {
-      const revisions = new Map<Handler, number>()
-      const snapshot = await this.client.getSnapshot((ids) => {
-        for (const id of ids) {
-          const handler = this.handlers.get(id)
-          if (handler) {
-            revisions.set(handler, handler.liveRevision)
-          }
-        }
-      })
+      const reads = new Map<string, DeviceRead>()
+      const snapshot = await this.client.getSnapshot(ids => this.recordReads(reads, ids))
       if (!this.stopped) {
-        this.applySnapshot(snapshot, revisions)
+        this.applySnapshot(snapshot, reads)
       }
     } catch (error) {
       this.log.error(`Could not refresh Alarm.com devices: ${describeError(error)}`)
@@ -233,7 +247,7 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     return undefined
   }
 
-  private applySnapshot(snapshot: DeviceSnapshot, revisions: ReadonlyMap<Handler, number>): void {
+  private applySnapshot(snapshot: DeviceSnapshot, reads: ReadonlyMap<string, DeviceRead>): void {
     if (!this.config) {
       return
     }
@@ -260,7 +274,9 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, toRemove)
       for (const accessory of toRemove) {
         this.cached.delete(accessory.UUID)
-        this.handlers.delete(accessory.context.id as string)
+        const id = accessory.context.id as string
+        this.untrackContact(this.handlers.get(id))
+        this.handlers.delete(id)
       }
     }
 
@@ -280,7 +296,8 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     for (const device of plan.keep) {
       const handler = this.handlers.get(device.id)
       if (handler) {
-        handler.update(device.device as never, revisions.get(handler) ?? 0)
+        const read = reads.get(device.id)
+        this.applyRead(handler, device.device, read?.handler === handler ? read : undefined)
       } else {
         const accessory = this.accessoryFor(device.id)
         if (accessory) {
@@ -296,12 +313,17 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
       ? new PartitionAccessory({ ...context, client: this.client!, armingModes: this.config!.armingModes }, accessory, device.device as never)
       : new SensorAccessory(context, accessory, device.device as never, device.kind)
     this.handlers.set(device.id, handler)
+    this.trackContact(handler)
   }
 
   private handleEvent(event: DeviceEvent): void {
     const handler = this.handlers.get(event.deviceId)
+    if (!isKnownEventType(event.eventType) && !this.loggedEventTypes.has(event.eventType)) {
+      this.loggedEventTypes.add(event.eventType)
+      this.log.info(`Alarm.com sent an unknown event code: ${event.eventType}`)
+    }
     if (!handler) {
-      this.logger.debug(`Event ${event.eventType} for unknown device ${event.deviceId}; scheduling a full refresh`)
+      this.logger.debug(`Event ${event.eventType} for an unknown device; scheduling a full refresh`)
       this.scheduleReconcile(UNKNOWN_DEVICE_RECONCILE_DELAY_MS)
       return
     }
@@ -313,9 +335,121 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
     const carriesState = event.partitionState !== undefined || event.alarm !== undefined || event.sensorState !== undefined || event.bypassed !== undefined || event.tampered
     if (carriesState) {
       handler.applyEvent(event)
+      this.trackContact(handler)
       return
     }
     this.scheduleRefresh(handler)
+  }
+
+  private recordReads(reads: Map<string, DeviceRead>, ids: readonly string[]): void {
+    const order = ++this.readCount
+    for (const id of ids) {
+      const handler = this.handlers.get(id)
+      if (handler) {
+        reads.set(id, { handler, revision: handler.liveRevision, order, startedAt: Date.now() })
+      }
+    }
+  }
+
+  private applyRead(handler: Handler, device: unknown, read?: DeviceRead): void {
+    if (handler instanceof PartitionAccessory) {
+      handler.update(device as Partition, read?.revision ?? 0)
+      return
+    }
+    handler.update(device as Sensor, read?.revision ?? 0, read)
+    this.trackContact(handler)
+  }
+
+  /**
+   * A close event can get lost. While at least one contact is open, one shared check
+   * reads all contacts, with a pause that doubles after each read. A contact that REST
+   * closed gets one more read, because Alarm.com can give an old answer.
+   */
+  private trackContact(handler: Handler): void {
+    if (!(handler instanceof SensorAccessory) || !handler.needsCheck) {
+      this.untrackContact(handler)
+      return
+    }
+    // A repeated open event must not change the schedule.
+    const unconfirmed = handler.closeUnconfirmed
+    if (this.openContacts.get(handler) === unconfirmed) {
+      return
+    }
+    this.openContacts.set(handler, unconfirmed)
+    this.checkDelayMs = unconfirmed ? Math.min(this.checkDelayMs, CLOSE_CONFIRMATION_MS) : CONTACT_CHECK_FIRST_DELAY_MS
+    if (!this.checking) {
+      this.scheduleContactCheck()
+    }
+  }
+
+  private untrackContact(handler?: Handler): void {
+    if (handler instanceof SensorAccessory && this.openContacts.delete(handler) && this.openContacts.size === 0) {
+      this.stopContactCheck()
+    }
+  }
+
+  private stopContactCheck(): void {
+    clearTimeout(this.checkTimer)
+    this.checkTimer = undefined
+  }
+
+  /** Can move a planned check forward, but never back, and never into a pause after a failure. */
+  private scheduleContactCheck(): void {
+    const dueAt = Math.max(Date.now() + this.checkDelayMs, this.checkHoldUntil)
+    if (this.checkTimer && this.checkDueAt <= dueAt) {
+      return
+    }
+    this.stopContactCheck()
+    this.checkDueAt = dueAt
+    this.checkTimer = setTimeout(() => {
+      this.checkTimer = undefined
+      void this.checkContacts()
+    }, dueAt - Date.now())
+    this.checkTimer.unref()
+  }
+
+  private async checkContacts(): Promise<void> {
+    if (!this.client || this.stopped) {
+      return
+    }
+    // Polling already reads every device. Checks never sign in, so they cannot lock the
+    // account; keep-alive and the full refresh renew the session.
+    if (this.pollTimer || !this.client.isLoggedIn) {
+      this.scheduleContactCheck()
+      return
+    }
+    this.checking = true
+    this.checkDelayMs = Math.min(this.checkDelayMs * 2, CONTACT_CHECK_MAX_DELAY_MS)
+    const contacts = [...this.handlers.values()].filter(h => h instanceof SensorAccessory && h.kind === 'contact').map(h => h.id)
+    try {
+      const reads = new Map<string, DeviceRead>()
+      const sensors = await this.client.getSensors(contacts, ids => this.recordReads(reads, ids))
+      if (this.stopped) {
+        return
+      }
+      this.checkFailures = 0
+      let corrected = 0
+      for (const sensor of sensors) {
+        const read = reads.get(sensor.id)
+        const handler = this.handlers.get(sensor.id)
+        if (read && handler instanceof SensorAccessory && handler === read.handler) {
+          corrected += handler.confirmState(sensor.state, read.revision, read) ? 1 : 0
+          this.trackContact(handler)
+        }
+      }
+      if (corrected > 0) {
+        this.log.info(`Corrected ${corrected} contact sensor${corrected === 1 ? '' : 's'} after a missed live event`)
+      }
+    } catch (error) {
+      const pause = Math.min(CONTACT_CHECK_FAILURE_PAUSE_MS * 2 ** this.checkFailures++, CONTACT_CHECK_MAX_DELAY_MS)
+      this.checkHoldUntil = Date.now() + pause
+      this.logger.debug(`Could not check open contact sensors (${safeRequestErrorDetail(error) ?? 'unexpected error'}); next check in at least ${pause / 60_000} min`)
+    } finally {
+      this.checking = false
+    }
+    if (!this.stopped && this.openContacts.size > 0) {
+      this.scheduleContactCheck()
+    }
   }
 
   private scheduleRefresh(handler: Handler): void {
@@ -328,18 +462,16 @@ export class AlarmDotComPlatform implements DynamicPlatformPlugin {
         return
       }
       try {
-        let revision: number | undefined
-        const onReadStart = () => {
-          revision = handler.liveRevision
-        }
+        const reads = new Map<string, DeviceRead>()
+        const onReadStart = () => this.recordReads(reads, [handler.id])
         const device = handler instanceof PartitionAccessory
           ? await this.client.getPartition(handler.id, onReadStart)
           : await this.client.getSensor(handler.id, handler.sensorKind, onReadStart)
         if (!this.stopped && this.handlers.get(handler.id) === handler) {
-          handler.update(device as never, revision)
+          this.applyRead(handler, device, reads.get(handler.id))
         }
       } catch (error) {
-        this.log.warn(`Could not refresh ${handler.id}: ${describeError(error)}`)
+        this.log.warn(`Could not refresh a device: ${safeRequestErrorDetail(error) ?? 'unexpected error'}`)
       }
     }, SINGLE_DEVICE_REFRESH_DELAY_MS)
     timer.unref()
