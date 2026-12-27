@@ -6,6 +6,7 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { BATCH_SIZE } from '../../src/api/client.js'
 import { PartitionState } from '../../src/api/types.js'
 import { HAP_SECURITY } from '../../src/platform/mapping.js'
 import { PartitionAccessory } from '../../src/platform/partition.js'
@@ -15,7 +16,7 @@ import { fakeHomebridge } from '../helpers/fake-homebridge.js'
 import { FakeSocket } from '../helpers/fake-socket.js'
 import { fixture } from '../helpers/fixtures.js'
 import { hap, value } from '../helpers/hap.js'
-import { standardRoutes } from '../helpers/routes.js'
+import { LOGIN_PATH, standardRoutes } from '../helpers/routes.js'
 
 const { SecuritySystemCurrentState, SecuritySystemTargetState, StatusFault } = hap.Characteristic
 const PARTITIONS_PATH = '/web/api/devices/partitions'
@@ -184,6 +185,91 @@ describe('overlapping partition reads', () => {
     slow.release(listReply(PartitionState.Disarmed))
     await refresh
     expect(shown()).toEqual(both(HAP_SECURITY.AWAY_ARM))
+  })
+
+  it('orders the reads of a partition by its own batch of a full refresh', async () => {
+    const { platform, id: inSecondBatch, list, routes, registered } = setup(PartitionState.Disarmed)
+    const [unitId] = inSecondBatch.split('-')
+    const fillers = Array.from({ length: BATCH_SIZE }, (_, i) => `${unitId}-${1000 + i}`)
+    const inFirstBatch = fillers[0]
+    const panel = new Map([...fillers, inSecondBatch].map(id => [id, PartitionState.Disarmed]))
+    const resource = (id: string, state = panel.get(id)!) => ({ ...partitionResource({ description: `Area ${id}`, state, desiredState: state }), id })
+
+    const system = fixture<{ data: { relationships: { partitions: { data: unknown[] } } } }>('system.json')
+    system.data.relationships.partitions.data = [...panel.keys()].map(id => ({ id, type: 'devices/partition' }))
+    routes.find(r => r.path === '/web/api/systems/systems/13276704')!.reply = { json: system }
+    const batches: string[][] = []
+    list.reply = ({ url }) => {
+      const ids = url.searchParams.getAll('ids[]')
+      batches.push(ids)
+      return { json: { data: ids.map(id => resource(id)) } }
+    }
+    const lostResponse = () => {
+      throw new TypeError('fetch failed')
+    }
+    routes.unshift(
+      { method: 'POST', path: /\/armAway$/, reply: lostResponse },
+      { method: 'GET', path: /\/partitions\/[\d-]+$/, reply: ({ url }) => ({ json: { data: resource(url.pathname.split('/').pop()!) } }) },
+    )
+    await platform.start()
+    expect(batches.map(ids => ids.length)).toEqual([BATCH_SIZE, 1])
+    expect(batches[0]).toContain(inFirstBatch)
+    expect(batches[1]).toEqual([inSecondBatch])
+    const current = (id: string) => value(registered.find(a => a.context.id === id)!.getService(hap.Service.SecuritySystem)!, SecuritySystemCurrentState)
+
+    const firstBatch = hold(list)
+    const refresh = platform.reconcile()
+    await firstBatch.started
+    for (const id of [inFirstBatch, inSecondBatch]) {
+      panel.set(id, PartitionState.ArmedAway)
+      await (platform.handlers.get(id) as PartitionAccessory).setTargetState(HAP_SECURITY.AWAY_ARM)
+      await vi.waitFor(() => expect(current(id)).toBe(HAP_SECURITY.AWAY_ARM))
+    }
+    // Someone disarms at the panel before the second batch starts.
+    panel.set(inSecondBatch, PartitionState.Disarmed)
+    firstBatch.release({ json: { data: fillers.map(id => resource(id, PartitionState.Disarmed)) } })
+    await refresh
+
+    expect(batches).toHaveLength(3)
+    expect(current(inFirstBatch)).toBe(HAP_SECURITY.AWAY_ARM)
+    expect(current(inSecondBatch)).toBe(HAP_SECURITY.DISARMED)
+  })
+
+  describe('when a read is repeated after a new sign-in', () => {
+    const expired: FakeReply = { status: 403, json: { errors: [{ status: '403', code: 403 }] } }
+    const signIns = (calls: Array<{ method: string, url: URL }>) => calls.filter(c => c.method === 'POST' && c.url.pathname === LOGIN_PATH).length
+
+    it('counts a full refresh from its repeated request', async () => {
+      const { platform, list, single, handler, shown, calls } = await boot(PartitionState.Disarmed)
+      const slow = hold(list)
+      const refresh = platform.reconcile()
+      await slow.started
+      single.reply = singleReply(PartitionState.ArmedAway)
+      await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+      await vi.waitFor(() => expect(shown()).toEqual(both(HAP_SECURITY.AWAY_ARM)))
+
+      list.reply = listReply(PartitionState.Disarmed)
+      slow.release(expired)
+      await refresh
+      expect(signIns(calls)).toBe(2)
+      expect(shown()).toEqual(both(HAP_SECURITY.DISARMED))
+    })
+
+    it('counts a single-partition read from its repeated request', async () => {
+      const { platform, list, single, handler, shown, calls } = await boot(PartitionState.Disarmed)
+      const slow = hold(single)
+      await handler.setTargetState(HAP_SECURITY.AWAY_ARM)
+      await settle()
+      await slow.started
+      list.reply = listReply(PartitionState.ArmedAway)
+      await platform.reconcile()
+      expect(shown()).toEqual(both(HAP_SECURITY.AWAY_ARM))
+
+      single.reply = singleReply(PartitionState.Disarmed)
+      slow.release(expired)
+      await vi.waitFor(() => expect(shown()).toEqual(both(HAP_SECURITY.DISARMED)))
+      expect(signIns(calls)).toBe(2)
+    })
   })
 
   // Both reads start before the accessory exists. The read that started later must win.
