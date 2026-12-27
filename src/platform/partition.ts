@@ -7,7 +7,6 @@ import type { ArmingModeConfig } from './config.js'
 
 import { describeError } from '../api/client.js'
 import { UnconfirmedCommandError } from '../api/errors.js'
-import { PartitionState } from '../api/types.js'
 import { PLUGIN_VERSION } from '../settings.js'
 import { HAP_SECURITY, partitionCurrentState, partitionTargetState, targetToArmMode, validTargetStates } from './mapping.js'
 
@@ -29,9 +28,7 @@ export class PartitionAccessory {
   private fallbackTarget?: number
   private commandQueue = Promise.resolve()
   private commandSequence = 0
-  /** Counts read starts and live events, so that any two of them have a known order. */
-  private revision = 0
-  private appliedReadRevision = 0
+  private eventRevision = 0
   private stateRevision = 0
   private alarmRevision = 0
 
@@ -57,42 +54,28 @@ export class PartitionAccessory {
     target.setProps({ validValues: validTargetStates(partition) })
       .onSet(value => this.setTargetState(Number(value), Number(target.value)))
 
-    this.apply(partition)
+    this.update(partition)
   }
 
   get partition(): Partition {
     return this.current
   }
 
-  /** Take this once at the start of each REST read. Each access returns a new, higher number. */
   get liveRevision(): number {
-    return ++this.revision
+    return this.eventRevision
   }
 
-  /**
-   * Apply a REST read. A read that started before the last applied read is ignored, and
-   * fields that a live event changed after the read started are kept.
-   * Revision 0 means that the read started before this accessory existed.
-   */
   update(partition: Partition, readRevision = this.liveRevision): void {
-    if (readRevision < this.appliedReadRevision) {
+    // The result of a read that started later is already shown.
+    if (partition.readOrder !== undefined && this.current.readOrder !== undefined && partition.readOrder < this.current.readOrder) {
       return
     }
-    this.appliedReadRevision = readRevision
-    // The read that created this accessory can be newer than one with revision 0.
-    // Their order is not known, so do not let the latter disarm or clear an alarm.
-    const orderUnknown = readRevision === 0
-    const keepState = this.stateRevision > readRevision || (orderUnknown && partition.state === PartitionState.Disarmed)
-    const keepAlarm = this.alarmRevision > readRevision || (orderUnknown && !partition.hasActiveAlarm)
-    this.apply({
+    partition = {
       ...partition,
-      state: keepState ? this.current.state : partition.state,
-      desiredState: keepState ? this.current.desiredState : partition.desiredState,
-      hasActiveAlarm: keepAlarm ? this.current.hasActiveAlarm : partition.hasActiveAlarm,
-    })
-  }
-
-  private apply(partition: Partition): void {
+      state: this.stateRevision > readRevision ? this.current.state : partition.state,
+      desiredState: this.stateRevision > readRevision ? this.current.desiredState : partition.desiredState,
+      hasActiveAlarm: this.alarmRevision > readRevision ? this.current.hasActiveAlarm : partition.hasActiveAlarm,
+    }
     const { Characteristic } = this.deps.hap
     this.current = partition
     this.service.getCharacteristic(Characteristic.SecuritySystemTargetState).setProps({ validValues: validTargetStates(partition) })
@@ -122,14 +105,14 @@ export class PartitionAccessory {
 
   applyEvent(event: DeviceEvent): void {
     if (event.partitionState !== undefined) {
-      this.stateRevision = ++this.revision
+      this.stateRevision = ++this.eventRevision
       this.alarmRevision = this.stateRevision
-      this.apply({ ...this.current, state: event.partitionState, desiredState: event.partitionState, hasActiveAlarm: false })
+      this.update({ ...this.current, state: event.partitionState, desiredState: event.partitionState, hasActiveAlarm: false })
       return
     }
     if (event.alarm === 'triggered' || event.alarm === 'cancelled') {
-      this.alarmRevision = ++this.revision
-      this.apply({ ...this.current, hasActiveAlarm: event.alarm === 'triggered' })
+      this.alarmRevision = ++this.eventRevision
+      this.update({ ...this.current, hasActiveAlarm: event.alarm === 'triggered' })
     } else if (event.alarm === 'pending') {
       this.deps.log.info(`"${this.current.name}": alarm pending`)
     }

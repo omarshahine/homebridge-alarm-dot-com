@@ -186,26 +186,39 @@ describe('overlapping partition reads', () => {
     expect(shown()).toEqual(both(HAP_SECURITY.AWAY_ARM))
   })
 
-  // Both reads start before the accessory exists, so their order is not known.
-  it.each([
-    { name: 'keeps armed', first: PartitionState.ArmedAway, second: PartitionState.Disarmed },
-    { name: 'shows armed', first: PartitionState.Disarmed, second: PartitionState.ArmedAway },
-  ])('$name when two reads of a new partition disagree', async ({ first, second }) => {
-    const { platform, id, list, registered } = setup(PartitionState.Disarmed)
-    list.reply = { json: { data: [] } }
-    await platform.start()
-    expect(platform.handlers.has(id)).toBe(false)
-    const a = hold(list)
-    const readA = platform.reconcile()
-    await a.started
-    const b = hold(list)
-    const readB = platform.reconcile()
-    await b.started
-    a.release(listReply(first))
-    await readA
-    b.release(listReply(second))
-    await readB
-    const service = registered.find(x => x.context.id === id)!.getService(hap.Service.SecuritySystem)!
-    expect(value(service, SecuritySystemCurrentState)).toBe(HAP_SECURITY.AWAY_ARM)
+  // Both reads start before the accessory exists. The read that started later must win.
+  describe.each([
+    { arrival: 'in start order', olderFirst: true },
+    { arrival: 'in reverse order', olderFirst: false },
+  ])('of a new partition, with responses $arrival', ({ olderFirst }) => {
+    it.each([
+      { name: 'an arm', older: listReply(PartitionState.Disarmed), later: listReply(PartitionState.ArmedAway), current: HAP_SECURITY.AWAY_ARM, target: HAP_SECURITY.AWAY_ARM },
+      { name: 'a disarm', older: listReply(PartitionState.ArmedAway), later: listReply(PartitionState.Disarmed), current: HAP_SECURITY.DISARMED, target: HAP_SECURITY.DISARMED },
+      { name: 'a new alarm', older: listReply(PartitionState.ArmedAway), later: listReply(PartitionState.ArmedAway, { hasActiveAlarm: true }), current: HAP_SECURITY.ALARM_TRIGGERED, target: HAP_SECURITY.AWAY_ARM },
+      { name: 'a cleared alarm', older: listReply(PartitionState.ArmedAway, { hasActiveAlarm: true }), later: listReply(PartitionState.ArmedAway), current: HAP_SECURITY.AWAY_ARM, target: HAP_SECURITY.AWAY_ARM },
+    ])('shows $name from the later read', async ({ older, later, current, target }) => {
+      const { platform, id, list, registered } = setup(PartitionState.Disarmed)
+      list.reply = { json: { data: [] } }
+      await platform.start()
+      expect(platform.handlers.has(id)).toBe(false)
+
+      const reads: Array<{ respond: () => Promise<void> }> = []
+      for (const reply of [older, later]) {
+        const held = hold(list)
+        const done = platform.reconcile()
+        await held.started
+        reads.push({ respond: () => {
+          held.release(reply)
+          return done
+        } })
+      }
+      for (const read of olderFirst ? reads : reads.reverse()) {
+        await read.respond()
+      }
+
+      const service = registered.find(a => a.context.id === id)!.getService(hap.Service.SecuritySystem)!
+      expect(value(service, SecuritySystemCurrentState)).toBe(current)
+      expect(value(service, SecuritySystemTargetState)).toBe(target)
+    })
   })
 })

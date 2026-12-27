@@ -44,6 +44,7 @@ export class AlarmDotComClient extends EventEmitter {
   private loginInFlight?: Promise<LoginResult>
   private keepAliveTimer?: NodeJS.Timeout
   private reloadTimer?: NodeJS.Timeout
+  private partitionReadCount = 0
 
   constructor(options: ClientOptions) {
     super()
@@ -285,14 +286,20 @@ export class AlarmDotComClient extends EventEmitter {
   /** onReadStart runs with the requested IDs immediately before each device batch GET. */
   async getSnapshot(onReadStart?: (ids: readonly string[]) => void): Promise<DeviceSnapshot> {
     const system = await this.getSystem()
+    const partitionReads = new Map<string, number>()
+    const onPartitionReadStart = (ids: readonly string[]) => {
+      const order = ++this.partitionReadCount
+      ids.forEach(id => partitionReads.set(id, order))
+      onReadStart?.(ids)
+    }
     const [partitionResources, sensorResources, waterResources] = await Promise.all([
-      this.fetchCollection('partitions', system.partitionIds, onReadStart),
+      this.fetchCollection('partitions', system.partitionIds, onPartitionReadStart),
       this.fetchCollection('sensors', system.sensorIds, onReadStart),
       this.fetchCollection('waterSensors', system.waterSensorIds, onReadStart),
     ])
     return {
       system,
-      partitions: partitionResources.map(parsePartition),
+      partitions: partitionResources.map(r => ({ ...parsePartition(r), readOrder: partitionReads.get(r.id) })),
       sensors: [
         ...sensorResources.map(r => parseSensor(r, 'sensor')),
         ...waterResources.map(r => parseSensor(r, 'water')),
@@ -301,9 +308,13 @@ export class AlarmDotComClient extends EventEmitter {
   }
 
   async getPartition(id: string, onReadStart?: () => void): Promise<Partition> {
-    const res = await this.readDevices(`partitions/${id}`, onReadStart)
+    let readOrder: number | undefined
+    const res = await this.readDevices(`partitions/${id}`, () => {
+      readOrder = ++this.partitionReadCount
+      onReadStart?.()
+    })
     const [resource] = resourcesOf(res.body)
-    return parsePartition(resource)
+    return { ...parsePartition(resource), readOrder }
   }
 
   async getSensor(id: string, kind: SensorKind, onReadStart?: () => void): Promise<Sensor> {
