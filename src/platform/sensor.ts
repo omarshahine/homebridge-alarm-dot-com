@@ -4,8 +4,20 @@ import type { DeviceEvent, Sensor, SensorKind } from '../api/types.js'
 import type { AccessoryContext, AccessoryLike } from './accessory-types.js'
 import type { SensorServiceKind } from './mapping.js'
 
+import { SensorState } from '../api/types.js'
 import { PLUGIN_VERSION } from '../settings.js'
-import { carbonMonoxideDetected, contactSensorState, leakDetected, motionDetected, smokeDetected } from './mapping.js'
+import { carbonMonoxideDetected, contactSensorState, isInconclusiveContactState, leakDetected, motionDetected, smokeDetected } from './mapping.js'
+
+/** REST can lag behind live events, so a read this soon after an event cannot reverse it. */
+export const LIVE_EVENT_GRACE_MS = 20_000
+/** A contact that REST closed needs a second read this much later, because the answer can be old. */
+export const CLOSE_CONFIRMATION_MS = 60_000
+
+export interface RestRead {
+  /** Start order of the read. Two reads can start in the same millisecond. */
+  order: number
+  startedAt: number
+}
 
 const MODEL: Record<SensorServiceKind, string> = {
   contact: 'Contact Sensor',
@@ -24,6 +36,10 @@ export class SensorAccessory {
   private stateRevision = 0
   private bypassRevision = 0
   private tamperRevision = 0
+  private stateEventAt = Number.NEGATIVE_INFINITY
+  private stateReadOrder = 0
+  private closedByReadAt?: number
+  private stateHeld = false
 
   constructor(private readonly deps: AccessoryContext, private readonly accessory: AccessoryLike, sensor: Sensor, readonly kind: SensorServiceKind) {
     this.id = sensor.id
@@ -64,11 +80,58 @@ export class SensorAccessory {
     return this.eventRevision
   }
 
-  update(sensor: Sensor, readRevision = this.liveRevision): void {
+  /** True while a contact is open, its close is unconfirmed, or a REST read disagreed with a recent live event. */
+  get needsCheck(): boolean {
+    return this.kind === 'contact' && (this.current.state === SensorState.Open || this.stateHeld || this.closeUnconfirmed)
+  }
+
+  /** True after a REST read, and not a live event, closed the contact. */
+  get closeUnconfirmed(): boolean {
+    return this.closedByReadAt !== undefined
+  }
+
+  /** Apply only the contact position from a REST read. Returns whether HomeKit changed. */
+  confirmState(state: SensorState, readRevision: number, read: RestRead): boolean {
+    const before = contactSensorState(this.current.state)
+    this.current = { ...this.current, state: this.mergeState(state, readRevision, read) }
+    this.applyState(this.current.state)
+    return contactSensorState(this.current.state) !== before
+  }
+
+  private mergeState(state: SensorState, readRevision: number, read?: RestRead): SensorState {
+    const current = this.current.state
+    if (this.stateRevision > readRevision) {
+      return current
+    }
+    if (this.kind !== 'contact' || !read) {
+      return state
+    }
+    if (read.order < this.stateReadOrder) {
+      return current
+    }
+    this.stateReadOrder = read.order
+    if ((current === SensorState.Open || this.closeUnconfirmed) && isInconclusiveContactState(state)) {
+      return current
+    }
+    this.stateHeld = state !== current && read.startedAt - this.stateEventAt < LIVE_EVENT_GRACE_MS
+    if (this.stateHeld) {
+      return current
+    }
+    if (state === SensorState.Open) {
+      this.closedByReadAt = undefined
+    } else if (current === SensorState.Open) {
+      this.closedByReadAt = read.startedAt
+    } else if (this.closedByReadAt !== undefined && read.startedAt - this.closedByReadAt >= CLOSE_CONFIRMATION_MS) {
+      this.closedByReadAt = undefined
+    }
+    return state
+  }
+
+  update(sensor: Sensor, readRevision = this.liveRevision, read?: RestRead): void {
     // Merge REST fields with any live fields updated since the read began.
     sensor = {
       ...sensor,
-      state: this.stateRevision > readRevision ? this.current.state : sensor.state,
+      state: this.mergeState(sensor.state, readRevision, read),
       isBypassed: this.bypassRevision > readRevision ? this.current.isBypassed : sensor.isBypassed,
     }
     const { Service, Characteristic } = this.deps.hap
@@ -92,6 +155,9 @@ export class SensorAccessory {
     const { Characteristic } = this.deps.hap
     if (event.sensorState !== undefined) {
       this.stateRevision = ++this.eventRevision
+      this.stateEventAt = Date.now()
+      this.stateHeld = false
+      this.closedByReadAt = undefined
       this.update({ ...this.current, state: event.sensorState })
     }
     if (event.bypassed !== undefined) {

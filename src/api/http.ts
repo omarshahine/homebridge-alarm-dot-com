@@ -109,7 +109,7 @@ export class HttpSession {
         signal: AbortSignal.timeout(this.timeoutMs),
       })
       this.storeCookies(response, url)
-      this.logger.debug(`${currentMethod} ${new URL(url).pathname} -> ${response.status}`)
+      this.logger.debug(`${currentMethod} ${new URL(url).pathname.replace(/\d+-\d+/g, '<device>')} -> ${response.status}`)
 
       const isRedirect = response.status >= 300 && response.status < 400 && response.headers.has('location')
       if (isRedirect && (options.redirect ?? 'follow') === 'follow') {

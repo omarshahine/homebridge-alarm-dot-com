@@ -98,6 +98,13 @@ export function sensorServiceKind(s: Pick<Sensor, 'kind' | 'deviceType' | 'state
   return kindFromState(s.state)
 }
 
+/** States that do not say whether a contact is open now. OpenedClosed describes a transition, not a final state. */
+const INCONCLUSIVE_CONTACT_STATES: ReadonlySet<SensorState> = new Set([SensorState.Unknown, SensorState.OpenedClosed, SensorState.Issue])
+
+export function isInconclusiveContactState(state: SensorState): boolean {
+  return INCONCLUSIVE_CONTACT_STATES.has(state)
+}
+
 export function contactSensorState(state: SensorState): 0 | 1 {
   return state === SensorState.Open ? 1 : 0
 }
