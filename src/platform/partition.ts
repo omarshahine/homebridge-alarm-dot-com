@@ -66,6 +66,10 @@ export class PartitionAccessory {
   }
 
   update(partition: Partition, readRevision = this.liveRevision): void {
+    // The result of a read that started later is already shown.
+    if (partition.readOrder !== undefined && this.current.readOrder !== undefined && partition.readOrder < this.current.readOrder) {
+      return
+    }
     partition = {
       ...partition,
       state: this.stateRevision > readRevision ? this.current.state : partition.state,

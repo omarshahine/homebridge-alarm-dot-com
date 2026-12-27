@@ -133,6 +133,8 @@ export interface Partition {
   hideForceBypass: boolean
   armingOptions: Record<ArmMode, ArmingOption[]>
   supportsNightArming: boolean
+  /** Start order of the REST read that returned this partition. A higher number started later. */
+  readOrder?: number
 }
 
 export type SensorKind = 'sensor' | 'water'
